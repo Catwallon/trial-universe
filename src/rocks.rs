@@ -30,8 +30,8 @@ pub const MAX_INSTANCES: usize = 1 << 17;
 const MAX_DIST: f64 = 1500.0;
 /// Source rock size (m): sizes below are in these units.
 const BASE: f64 = 0.7;
-/// Longest rock shadow considered (m): a 6.5 m boulder under a low sun.
-const SHADOW_SWEEP: f64 = 40.0;
+/// Longest rock shadow considered (m): a 6.5 m boulder under an 8° sun.
+const SHADOW_SWEEP: f64 = 50.0;
 /// Smaller rocks cast no shadow (invisible next to the cost).
 const MIN_SHADOW_SIZE: f64 = 0.4;
 

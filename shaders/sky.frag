@@ -73,8 +73,12 @@ void main() {
         col += tr * vec3(0.08, 0.09, 0.06) * SUN_SPACE * max(dot(n, l), 0.0) * sunTransmittance(p, l);
     } else {
         float pixAngle = max(length(dFdx(v)), length(dFdy(v)));
-        vec3 space = stars(v, pixAngle);
-        // Sun disc with limb darkening; radiance = irradiance / solid angle.
+        // Stars drown in the daylight sky (eye adaptation): only visible where the
+        // air in front of them is dark, i.e. from high up or in the planet's shadow.
+        float skyLum = dot(ins, vec3(0.2126, 0.7152, 0.0722));
+        vec3 space = stars(v, pixAngle) * (1.0 - smoothstep(0.002, 0.03, skyLum));
+        // Sun disc with limb darkening; radiance = irradiance / solid angle. Bright
+        // enough to show through any daylight sky.
         float cs = dot(v, l);
         float fw = pixAngle * 1.5;
         float rad = acos(clamp(cs, -1.0, 1.0)), R = acos(SUN_COS);
@@ -84,11 +88,12 @@ void main() {
             float limb = 1.0 - 0.6 * (1.0 - sqrt(max(1.0 - x * x, 0.0)));
             space += disc * limb * SUN_SPACE / (R * R) * 0.02;
         }
-        // Stars drown in the daylight sky (eye adaptation): only visible where the
-        // air in front of them is dark, i.e. from high up or in the planet's shadow.
-        float skyLum = dot(ins, vec3(0.2126, 0.7152, 0.0722));
-        space *= 1.0 - smoothstep(0.002, 0.03, skyLum);
         col += tr * space;
+        // Glare (light scattered in the eye / lens): a bright core and a wide halo
+        // around the sun, from the ground as from space, dimmed and reddened by the air
+        // toward the sun, gone once the planet hides it.
+        float glare = 0.6 * exp(-rad / 0.012) + 0.05 * exp(-rad / 0.1) + 0.006 * exp(-rad / 0.5);
+        col += SUN_SPACE * sunTransmittance(c, l) * glare;
     }
 
     col = aces(col);

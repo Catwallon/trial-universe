@@ -15,11 +15,12 @@ use glam::{DVec3, Mat4, Vec4};
 pub const CASCADES: usize = 4;
 pub const MAP_SIZE: u32 = 2048;
 /// Casters this far toward the sun from a cascade still land in its depth range (m).
-const EXTRA: f64 = 4000.0;
-/// Longest shadow a tree casts (35 m pine at 40° sun elevation, with margin).
-pub const TREE_SWEEP: f64 = 60.0;
-/// Longest shadow the relief casts that we care about (~1.7 km of relief, 40° sun).
-pub const TERRAIN_SWEEP: f64 = 3000.0;
+const EXTRA: f64 = 20_000.0;
+/// Longest shadow a tree casts that we keep (35 m pine under an 8° sun; the sun
+/// orbits, so shadows grow toward dusk).
+pub const TREE_SWEEP: f64 = 250.0;
+/// Longest shadow the relief casts that we care about (~1.7 km of relief, 8° sun).
+pub const TERRAIN_SWEEP: f64 = 12_000.0;
 
 /// std140 uniform block read by the fragment shaders (`shaders/frame.glsl`): the
 /// shadow cascades, and the haze of the atmosphere.

@@ -9,6 +9,7 @@ mod mesh;
 mod planet;
 mod rocks;
 mod shadow;
+mod sun;
 mod terrain;
 mod trees;
 
@@ -43,10 +44,12 @@ struct Args {
     pitch: f64,
     /// Weather visibility: index into `haze::CONDITIONS`.
     haze: usize,
+    /// Solar time at the start camera (h).
+    sun_hour: f64,
 }
 
 fn parse_args() -> Args {
-    let mut a = Args { preset: 1, screenshot: None, max_frames: 600, demo_edits: false, bench: 0, still: false, clouds: 0.0, pitch: 0.0, haze: 0 };
+    let mut a = Args { preset: 1, screenshot: None, max_frames: 600, demo_edits: false, bench: 0, still: false, clouds: 0.0, pitch: 0.0, haze: 0, sun_hour: 14.5 };
     let mut it = std::env::args().skip(1);
     while let Some(s) = it.next() {
         match s.as_str() {
@@ -58,6 +61,7 @@ fn parse_args() -> Args {
             "--pitch" => a.pitch = it.next().and_then(|v| v.parse().ok()).unwrap_or(0.0),
             "--haze" => a.haze = it.next().and_then(|v| v.parse().ok()).unwrap_or(0) % haze::CONDITIONS.len(),
             "--demo-edits" => a.demo_edits = true,
+            "--sun-hour" => a.sun_hour = it.next().and_then(|v| v.parse().ok()).unwrap_or(14.5),
             "--max-frames" => a.max_frames = it.next().and_then(|v| v.parse().ok()).unwrap_or(600),
             _ => eprintln!("unknown argument: {s}"),
         }
@@ -84,6 +88,7 @@ struct App {
     shadows: bool,
     /// Weather: index into `haze::CONDITIONS` (V cycles).
     haze: usize,
+    sun: sun::Sun,
     shadow_lists: [Vec<u32>; shadow::CASCADES],
     last: Instant,
     title_t: f64,
@@ -245,11 +250,11 @@ impl App {
             return;
         }
         gpu.begin_frame();
-        // Local sun: 40° above the horizon wherever the camera is (permanent afternoon).
-        let up = self.cam.pos.normalize();
-        let east = DVec3::Y.cross(up).try_normalize().unwrap_or(DVec3::X);
-        let north = up.cross(east);
-        let sun_d = up * 40f64.to_radians().sin() + (east * 0.6 + north * 0.8).normalize() * 40f64.to_radians().cos();
+        // The sun orbits the planet (frozen for screenshots and benchmarks: reproducible).
+        if self.args.screenshot.is_none() && self.args.bench == 0 {
+            self.sun.advance(dt);
+        }
+        let sun_d = self.sun.dir();
         let sun = sun_d.as_vec3();
         let cascades = shadow::Cascades::new(
             &shadow::ViewParams {
@@ -379,10 +384,15 @@ impl App {
             let s = lod.stats;
             let edits = lod.edits.read().unwrap().len();
             window.set_title(&format!(
-                "Planète voxel 1/100 · {:.0} fps · alt {} · vitesse ×{:.2} · tuiles {} affichées / {} en cache / {} en calcul · niveau min {} · arbres {} · rochers {} · coins déplacés {} · mer {:+.0} m · visibilité {} · LOD {:.0}px · {}",
+                "Planète voxel 1/100 · {:.0} fps · alt {} · vitesse ×{:.2} · soleil {:02}:{:02} {:+.0}° ×{}{} · tuiles {} affichées / {} en cache / {} en calcul · niveau min {} · arbres {} · rochers {} · coins déplacés {} · mer {:+.0} m · visibilité {} · LOD {:.0}px · {}",
                 self.frames_since_title as f64 / self.title_t,
                 fmt_len(self.cam.altitude()),
                 self.cam.speed_mult,
+                self.sun.local_hour(self.cam.pos) as u32,
+                (self.sun.local_hour(self.cam.pos).fract() * 60.0) as u32,
+                self.sun.elevation(self.cam.pos),
+                self.sun.speed,
+                if self.sun.paused { " (pause)" } else { "" },
                 s.drawn,
                 s.cached,
                 s.in_flight,
@@ -482,6 +492,19 @@ impl ApplicationHandler for App {
                     KeyCode::KeyG if !event.repeat => self.grid = (self.grid + 1) % 3,
                     KeyCode::KeyO if !event.repeat => self.shadows = !self.shadows,
                     KeyCode::KeyV if !event.repeat => self.haze = (self.haze + 1) % haze::CONDITIONS.len(),
+                    KeyCode::KeyT if !event.repeat => self.sun.paused = !self.sun.paused,
+                    KeyCode::Comma | KeyCode::Period => {
+                        let fwd = code == KeyCode::Period;
+                        if self.keys.contains(&KeyCode::ShiftLeft) {
+                            // Shift: jump one hour.
+                            let up = self.cam.pos;
+                            let h = self.sun.local_hour(up) + if fwd { 1.0 } else { -1.0 };
+                            self.sun.set_local_hour(up, h);
+                        } else {
+                            let f = if fwd { 2.0 } else { 0.5 };
+                            self.sun.speed = (self.sun.speed * f).clamp(1.0 / 16.0, 4096.0);
+                        }
+                    }
                     KeyCode::F12 if !event.repeat => self.want_shot = true,
                     KeyCode::KeyK => self.args.clouds = (self.args.clouds - 0.05).max(-1.0),
                     KeyCode::KeyL => self.args.clouds = (self.args.clouds + 0.05).min(1.0),
@@ -545,6 +568,8 @@ fn main() {
     let mut cam = Camera::new();
     cam.preset(args.preset);
     cam.look(0.0, -args.pitch.to_radians());
+    let mut sun = sun::Sun::new();
+    sun.set_local_hour(cam.pos, args.sun_hour);
     let el = EventLoop::new().unwrap();
     el.set_control_flow(ControlFlow::Poll);
     let weather = args.haze;
@@ -559,6 +584,7 @@ fn main() {
         grid: 1,
         shadows: std::env::var_os("NO_SHADOWS").is_none(),
         haze: weather,
+        sun,
         shadow_lists: Default::default(),
         last: Instant::now(),
         title_t: 0.0,
