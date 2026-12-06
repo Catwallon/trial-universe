@@ -8,12 +8,18 @@
 
 use std::path::{Path, PathBuf};
 
-/// (slot directory, ambientCG asset id, fallback colour) — order = material id.
-pub const SLOTS: [(&str, &str, [u8; 3]); 4] = [
+/// (slot directory, ambientCG asset id, fallback colour) — order = texture layer.
+/// Layers 0-3: Earth (grass, sand, rock, snow); 4-7: Mars (regolith, dust, rock, ice:
+/// the snow textures again, tinted in the shader).
+pub const SLOTS: [(&str, &str, [u8; 3]); 8] = [
     ("grass", "Grass004", [62, 88, 38]),
     ("sand", "Ground080", [196, 176, 136]),
     ("rock", "Rock058", [104, 102, 100]),
     ("snow", "Snow010A", [232, 236, 242]),
+    ("mars_regolith", "Ground108", [150, 88, 58]),
+    ("mars_dust", "Ground097", [190, 120, 78]),
+    ("mars_rock", "Rock029", [128, 70, 48]),
+    ("snow", "Snow010A", [236, 226, 220]),
 ];
 
 pub struct Materials {

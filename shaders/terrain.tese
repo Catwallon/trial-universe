@@ -57,19 +57,21 @@ void main() {
     float fade = (1.0 - smoothstep(6.0, 12.0, dist)) * (1.0 - skirt);
     vDisp = 0.0;
     if (fade > 0.0) {
-        vec4 t = vec4(alt - pc.params.w, slope, abs(dot(up, POLE)), arid);
-        vec4 w = materialWeights(t, boundaryNoise(pc.camPos.xyz + rel));
+        int planet = planetOf(of.z);
+        vec4 t = vec4(alt - (planet == EARTH ? pc.params.w : 0.0), slope, abs(dot(up, POLE)), arid);
+        vec4 w = surfaceWeights(planet, t, boundaryNoise(pc.camPos.xyz + rel));
         // Mip level matched to the micro-triangle size (~8 px).
         float micro = dist * 8.0 / (pc.params.y * 0.78);
         vec4 hm = vec4(0.5);
+        int L0 = 4 * planet; // first texture layer of this planet
         for (int m = 0; m < 4; m++) {
             if (w[m] <= 0.0) continue;
-            float texel = float(PERIOD[m]) * VOXEL_M / 2048.0;
+            float texel = float(PERIOD[L0 + m]) * VOXEL_M / 2048.0;
             float lod = max(log2(micro / texel), 0.0);
-            hm[m] = textureLod(texOrh, vec3(matUV(m, of.xy, g), m), lod).b;
+            hm[m] = textureLod(texOrh, vec3(matUV(L0 + m, of.xy, g), L0 + m), lod).b;
         }
         w = heightBlend(w, hm);
-        float h = dot(w, (hm - 0.5) * vec4(DISP[0], DISP[1], DISP[2], DISP[3]));
+        float h = dot(w, (hm - 0.5) * vec4(DISP[L0], DISP[L0 + 1], DISP[L0 + 2], DISP[L0 + 3]));
         rel += n * h * fade;
         vDisp = h * fade;
         alt += h * fade;

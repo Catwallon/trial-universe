@@ -31,13 +31,12 @@ layout(set = 0, binding = 3) uniform sampler2DArray texOrh; // AO, roughness, he
 
 layout(location = 0) out vec4 outColor;
 
-#define ATM_R pc.camPos.w
 #include "common.glsl"
 #include "atmosphere.glsl"
 #include "shadow.glsl"
 #include "water.glsl"
 
-// Roughness floor: vegetation and sand are never glossy, wet-looking rock is.
+// Roughness floor per slot: vegetation and sand are never glossy, wet-looking rock is.
 const float ROUGH_MIN[4] = float[](0.75, 0.6, 0.35, 0.3);
 const vec3 SKY = vec3(0.32, 0.45, 0.68) * 0.7;
 const vec3 BOUNCE = vec3(0.16, 0.13, 0.10) * 0.6;
@@ -76,7 +75,9 @@ void main() {
     vec3 V = normalize(-vRel);
     vec3 L = pc.sunDir.xyz;
     float dist = length(vRel);
-    float sea = pc.params.w;
+    int planet = planetOf(vOriginFace.z);
+    int L0 = 4 * planet; // this planet's first texture layer
+    float sea = planet == EARTH ? pc.params.w : 0.0;
 
     vec2 g = vGrid;
     vec2 gx = dFdxFine(g), gy = dFdyFine(g);
@@ -84,7 +85,7 @@ void main() {
     // --- material weights: continuous, from landscape-scale inputs only, boundaries
     // broken up by noise; height-blended below once the two candidates are sampled.
     vec4 t = vec4(vAlt - sea, vSlope, abs(dot(up, POLE)), vArid);
-    vec4 w = materialWeights(t, boundaryNoise(pc.camPos.xyz + vRel));
+    vec4 w = surfaceWeights(planet, t, boundaryNoise(pc.camPos.xyz + vRel));
 
     // --- tangent frame from the lattice coordinates (no stored tangents).
     vec3 dp1 = dFdx(vRel), dp2 = dFdy(vRel);
@@ -114,9 +115,9 @@ void main() {
     vec4 hm = vec4(0.5);
     for (int m = 0; m < 4; m++) {
         if (w[m] <= 0.0) continue; // heightBlend never revives a zero weight
-        float P = float(PERIOD[m]);
-        uvs[m] = matUV(m, vOriginFace.xy, g);
-        orh[m] = textureGrad(texOrh, vec3(uvs[m], m), gx / P, gy / P);
+        float P = float(PERIOD[L0 + m]);
+        uvs[m] = matUV(L0 + m, vOriginFace.xy, g);
+        orh[m] = textureGrad(texOrh, vec3(uvs[m], L0 + m), gx / P, gy / P);
         hm[m] = orh[m].b;
     }
     w = heightBlend(w, hm);
@@ -126,13 +127,13 @@ void main() {
     float ao = 0.0, rough = 0.0, shadow = 1.0;
     for (int m = 0; m < 4; m++) {
         if (w[m] < 0.002) continue;
-        float P = float(PERIOD[m]);
+        float P = float(PERIOD[L0 + m]);
         vec2 uv = uvs[m], dx = gx / P, dy = gy / P;
         if (m == dom && shadowW > 0.0) {
-            shadow = mix(1.0, selfShadow(m, uv, 1.0 - hm[m], lts, dx, dy), shadowW);
+            shadow = mix(1.0, selfShadow(L0 + m, uv, 1.0 - hm[m], lts, dx, dy), shadowW);
         }
-        vec3 a = textureGrad(texAlbedo, vec3(uv, m), dx, dy).rgb;
-        vec3 n = textureGrad(texNormal, vec3(uv, m), dx, dy).xyz * 2.0 - 1.0;
+        vec3 a = textureGrad(texAlbedo, vec3(uv, L0 + m), dx, dy).rgb * TINT[L0 + m];
+        vec3 n = textureGrad(texNormal, vec3(uv, L0 + m), dx, dy).xyz * 2.0 - 1.0;
         n.y = -n.y; // OpenGL-convention normal map, Vulkan (top-left) texture origin
         albedo += a * w[m];
         nts += n * w[m];
@@ -162,7 +163,7 @@ void main() {
     // Sunlight filtered by the air above this point (warmer and dimmer low on the
     // horizon, gone in the planet's shadow); skylight fades through twilight.
     vec3 world = pc.camPos.xyz + vRel;
-    vec3 sun = SUN_SPACE * sunTransmittance(world, L);
+    vec3 sun = sunAt(planet, world, L);
     float daylight = smoothstep(-0.12, 0.25, dot(up, L));
     // Sun shadows (relief, trees), looked up on the undisplaced surface: the shadow
     // map holds the plain tiles, the finer relief is the height-map march above.
@@ -190,12 +191,7 @@ void main() {
     }
 
     // --- aerial perspective: air between the camera and this point.
-    if (dist > 30.0 && !camUnder) {
-        vec3 ins, tr;
-        int n = int(clamp(dist / 2000.0, 4.0, 12.0));
-        atmosphere(pc.camPos.xyz, vRel / dist, dist, L, n, ign(gl_FragCoord.xy), ins, tr);
-        col = col * tr + ins;
-    }
+    if (!camUnder) col = aerial(col, pc.camPos.xyz, vRel, planet, L, ign(gl_FragCoord.xy));
 
     // --- voxel borders (G cycles: off / voxels / voxels + 32 & 1024 blocks).
     if (pc.params.z > 0.5) {

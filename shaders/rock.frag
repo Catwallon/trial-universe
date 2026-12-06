@@ -22,7 +22,6 @@ layout(set = 0, binding = 15) uniform sampler2DArray rockOrs; // AO, roughness
 
 layout(location = 0) out vec4 outColor;
 
-#define ATM_R pc.camPos.w
 #include "common.glsl"
 #include "atmosphere.glsl"
 
@@ -66,17 +65,13 @@ void main() {
     float F = 0.04 + 0.96 * pow(1.0 - max(dot(H, V), 0.0), 5.0);
     float spec = D * G * F / max(4.0 * ndv * ndl, 1e-4);
     float shadow = sunShadow(vRel, N, L, gl_FragCoord.xy);
-    vec3 sun = SUN_SPACE * sunTransmittance(pc.camPos.xyz + vRel, L);
+    vec3 sun = sunAt(EARTH, pc.camPos.xyz + vRel, L);
     float daylight = smoothstep(-0.12, 0.25, dot(up, L));
     // Faces turned to the ground get less sky (cheap occlusion for half-buried rocks).
     float sky = dot(Nw, up) * 0.5 + 0.5;
     vec3 col = (albedo * (1.0 - F) + spec) * sun * ndl * shadow
              + albedo * mix(BOUNCE, SKY, sky) * mix(0.5, 1.0, sky) * daylight;
     float dist = length(vRel);
-    if (dist > 30.0) {
-        vec3 ins, tr;
-        atmosphere(pc.camPos.xyz, vRel / dist, dist, L, int(clamp(dist / 2000.0, 4.0, 12.0)), ign(gl_FragCoord.xy), ins, tr);
-        col = col * tr + ins;
-    }
+    col = aerial(col, pc.camPos.xyz, vRel, EARTH, L, ign(gl_FragCoord.xy));
     outColor = vec4(aces(col), 1.0);
 }

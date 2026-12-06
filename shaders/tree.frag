@@ -28,7 +28,6 @@ layout(set = 0, binding = 9) uniform sampler2DArray bbOrs;
 
 layout(location = 0) out vec4 outColor;
 
-#define ATM_R pc.camPos.w
 #include "common.glsl"
 #include "atmosphere.glsl"
 
@@ -84,15 +83,11 @@ void main() {
 
     float ao = ors.r * mix(0.35, 1.0, vAO);
     // Sunlight filtered by the air, skylight fading at twilight, aerial perspective.
-    vec3 sun = SUN_SPACE * sunTransmittance(pc.camPos.xyz + vRel, L);
+    vec3 sun = sunAt(EARTH, pc.camPos.xyz + vRel, L);
     float daylight = smoothstep(-0.12, 0.25, dot(up, L));
     vec3 ambient = a.rgb * mix(BOUNCE, SKY, dot(Nw, up) * 0.5 + 0.5) * ao * daylight;
     vec3 col = (a.rgb * ndl + spec + trans) * sun * shadow * mix(0.6, 1.0, ao) + ambient;
     float dist = length(vRel);
-    if (dist > 30.0) {
-        vec3 ins, tr;
-        atmosphere(pc.camPos.xyz, vRel / dist, dist, L, int(clamp(dist / 2000.0, 4.0, 12.0)), ign(gl_FragCoord.xy), ins, tr);
-        col = col * tr + ins;
-    }
+    col = aerial(col, pc.camPos.xyz, vRel, EARTH, L, ign(gl_FragCoord.xy));
     outColor = vec4(aces(col), 1.0);
 }

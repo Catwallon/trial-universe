@@ -247,10 +247,10 @@ const EMPTY: (f64, f64) = (f64::MAX, f64::MIN);
 
 /// Build one tile into `out` (exactly TILE_VERTS long). Corner edits are applied on
 /// level-0 tiles only (sub-pixel anywhere else).
-pub fn build_tile(key: TileKey, edits: &planet::Edits, out: &mut [Vertex]) -> BuildInfo {
+pub fn build_tile(key: TileKey, edits: &planet::Edits, t: &terrain::Terrain, out: &mut [Vertex]) -> BuildInfo {
     debug_assert_eq!(out.len(), TILE_VERTS);
     let mut nodes = Box::new(Nodes { cube: [[0; 3]; EXT2], dir: [DVec3::ZERO; EXT2], h: [0.0; EXT2] });
-    sample_nodes(terrain::terrain(), key, &mut nodes);
+    sample_nodes(t, key, &mut nodes);
     let n = &*nodes;
     let use_edits = key.level == 0 && !edits.is_empty();
     let pos = |e: usize| {
@@ -266,7 +266,6 @@ pub fn build_tile(key: TileKey, edits: &planet::Edits, out: &mut [Vertex]) -> Bu
     let step = key.step();
     let face = key.face as usize;
     let lattice = (step < LANDFORM).then(|| {
-        let t = terrain::terrain();
         let (li0, lj0) = (x0.div_euclid(LANDFORM), y0.div_euclid(LANDFORM));
         let (li1, lj1) = (((x0 + 32 * step).min(N)).div_euclid(LANDFORM) + 1, ((y0 + 32 * step).min(N)).div_euclid(LANDFORM) + 1);
         let w = (li1 - li0 + 1) as usize;
@@ -367,7 +366,7 @@ mod tests {
                 TileKey { face, level: 0, x: last, y: last },
                 TileKey { face, level: 7, x: 3, y: 1000 },
             ] {
-                let info = build_tile(key, &planet::Edits::default(), &mut out);
+                let info = build_tile(key, &planet::Edits::default(), terrain::terrain(), &mut out);
                 assert!(info.center.is_finite() && info.h.0 <= info.h.1);
                 for v in &out {
                     assert!(v.pos.iter().all(|x| x.is_finite()), "{key:?}");
@@ -409,7 +408,7 @@ mod tests {
                 x: (r(7) % (tiles_per_edge - 1)) as u32,
                 y: (r(29) % (tiles_per_edge - 1)) as u32,
             };
-            build_tile(key, &edits, &mut out);
+            build_tile(key, &edits, terrain::terrain(), &mut out);
             for b in 0..GRID_V {
                 for a in 0..GRID_V {
                     let p = Vec3::from(out[b * GRID_V + a].pos);

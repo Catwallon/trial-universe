@@ -15,7 +15,7 @@ use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::Window;
 
 pub const MAX_DRAWS: usize = 8192;
-pub const ARENA_SLOTS: u32 = 6144; // × 24 KB ≈ 147 MB of vertex memory
+pub const ARENA_SLOTS: u32 = 8192; // × 24 KB ≈ 196 MB of vertex memory, split between the planets
 const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
 /// Indirect buffer layout, in units of MAX_DRAWS commands: all tiles, water, then one
 /// list per shadow cascade.

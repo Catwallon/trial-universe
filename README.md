@@ -3,10 +3,11 @@
 Rust + Vulkan 1.3 (ash, winit). Planète de rayon 63,71 km (Terre / 100) en voxels de 25 cm,
 coins déformables (étirement max ×1,5), bordures de voxels affichées, relief procédural à
 l'échelle **réelle** de la Terre (1:1), eau, matériaux PBR photoréalistes avec transitions
-naturelles.
+naturelles, et une **seconde planète martienne** voisine, visible en grand dans le ciel et où
+l'on peut se poser.
 
 ```bash
-./tools/fetch_materials.sh          # une fois : télécharge les matériaux (~106 Mo, CC0)
+./tools/fetch_materials.sh          # une fois : télécharge les matériaux Terre + Mars (~180 Mo, CC0)
 ./tools/convert_trees.py ~/Downloads/pine-trees-pack-lowpoly-game-ready-lods   # une fois : arbres
 ./tools/convert_rocks.py ~/Downloads/rock-17-free-rock-pack-vol3              # une fois : rochers
 cargo run --release                 # vue orbitale
@@ -24,6 +25,7 @@ avec des couleurs unies ; sans les packs d'arbres ou de rochers, sans arbres ou 
 | clic gauche | capturer la souris (Échap pour relâcher) |
 | ZQSD / WASD, Espace, C | se déplacer (vitesse ∝ altitude), Maj = ×5, molette = multiplicateur |
 | 1 … 9, 0 | orbite · prairie à 1,7 m · prairie à 60 cm · au-dessus du plus haut sommet · coin du cube · rivage · désert · pente rocheuse · dans une forêt · au-dessus d'une lisière (120 m) |
+| F1 … F4 | Mars vue depuis la Terre · Mars en orbite · au sol sur Mars face à la Terre · cratères martiens |
 | `[` / `]` | baisser / monter le niveau de la mer (10 m, Maj = 100 m) |
 | K / L | moins / plus de nuages |
 | E / Q | monter / descendre le coin visé (point rouge) |
@@ -182,6 +184,33 @@ propres branches) et l'eau : 4 cascades de cartes d'ombre 2048², profondeur D32
   cascade atteinte, si bien que chaque cascade dessine un préfixe de chaque groupe d'instances.
 - Sous les forêts, la canopée n'assombrit plus le soleil « à la main » (ce sont ses vraies
   ombres) ; elle masque toujours une partie du ciel (lumière ambiante).
+
+## Mars (`planets.rs`, `terrain.rs`, `shaders/atmosphere.glsl`)
+
+Une seconde planète, de **même rayon** que la Terre (63,7 km) : le réseau de voxels de 25 cm, le
+LOD et le maillage sont partagés, seuls la position, le relief, les matériaux et l'atmosphère
+changent. Son centre est à 330 km du centre de la Terre : vue depuis la face tournée vers elle,
+elle couvre ~28° du ciel (55 fois la Lune), et les deux atmosphères ne se touchent pas.
+
+- **Relief martien à l'échelle 1:1** : dichotomie hémisphérique, réseau de canyons (bruit
+  « ridged » creusé), **cratères sur 11 échelles** (20 km → 1,3 m : cuvette, rebord surélevé,
+  éjectas ; profondeur 5 % du diamètre pour les grands, 12 % pour les petits, parois ≤ ~35°),
+  collines, sol rocailleux et dunes dans les creux et les fonds de cratères. Les cratères sont
+  des « octaves » comme les autres : tronqués par LOD, interpolés aux coins des tuiles.
+- **Matériaux** (ambientCG, CC0, teintés ocre) : régolithe **Ground108**, poussière et dunes
+  **Ground097**, roche litée **Rock029** sur les parois de cratères et de canyons, glace polaire
+  (la neige, légèrement poussiéreuse). Mêmes 4 emplacements que sur Terre (couches 4 à 7).
+- **Atmosphère** : CO₂ très ténu (~2,6 % de la diffusion gazeuse terrestre) et beaucoup de
+  poussière (épaisseur optique ~0,3, diffusant plus le rouge que le bleu, échelle de hauteur
+  6 km) : ciel caramel, halo vers l'avant autour du soleil, limbe orangé depuis l'espace. Le
+  modèle physique de l'atmosphère est paramétré par planète (`Atmo`) ; un rayon traverse les
+  deux atmosphères dans l'ordre : Mars vue depuis la Terre est délavée par le ciel bleu de jour,
+  comme la Lune.
+- **Moteur** : un LOD par planète (l'arène de sommets est partagée en deux), les tuiles portent
+  leur planète (`face + 8 × planète`) ; la caméra suit la verticale de la planète la plus
+  proche et vole librement dans l'espace entre les deux (au-delà de ~25-60 km d'altitude), en
+  conservant la direction du regard quand elle se recale. Ombres portées sur la planète où
+  l'on se trouve. Pas encore d'arbres ni de rochers sur Mars.
 
 ## Eau
 

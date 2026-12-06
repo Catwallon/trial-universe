@@ -73,6 +73,9 @@ void main() {
     float np = dot(n, inPos);
     float alt = t.upAlt.w + np + (dot(inPos, inPos) - np * np) / (2.0 * rc);
     vec3 up = normalize(n * rc + inPos);
+    // The series is mm-exact near the tile origin but drifts kilometres away from it
+    // (skirts of huge distant tiles): there f32 on the full radius is plenty.
+    if (dot(inPos, inPos) > 1e6) alt = length(n * rc + inPos) - pc.camPos.w;
 
     vec3 rel = inPos + t.offsetStep.xyz;
     vSkirt = local < GRID_VERTS ? 0.0 : 1.0;
@@ -95,8 +98,9 @@ void main() {
     vOriginFace = t.originFaceBase.xyz;
     vAlt = alt;
     vUp = up;
-    vArid = WATER ? 0.0 : aridity(up);
-    vForest = WATER ? 0.0 : forest(up);
+    int planet = planetOf(t.originFaceBase.z);
+    vArid = WATER ? 0.0 : planet == MARS ? marsDust(up) : aridity(up);
+    vForest = WATER || planet == MARS ? 0.0 : forest(up);
     vDisp = 0.0;
     gl_Position = pc.viewProj * vec4(rel, 1.0);
 }

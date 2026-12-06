@@ -7,6 +7,7 @@ mod lod;
 mod materials;
 mod mesh;
 mod planet;
+mod planets;
 mod rocks;
 mod shadow;
 mod sun;
@@ -70,15 +71,27 @@ fn parse_args() -> Args {
 }
 
 struct Target {
+    planet: usize,
     face: usize,
     node: [i64; 3],
+}
+
+/// One planet's LOD output for this frame (planet-local, before merging).
+#[derive(Default)]
+struct Part {
+    gpu: Vec<TileGpu>,
+    slots: Vec<u32>,
+    water: Vec<u32>,
+    counts: (usize, usize),
 }
 
 struct App {
     args: Args,
     window: Option<Arc<Window>>,
     gpu: Option<Gpu>,
-    lod: Option<Lod>,
+    /// One LOD per planet (planets::EARTH, planets::MARS).
+    lods: Vec<Lod>,
+    parts: [Part; planets::COUNT],
     cam: Camera,
     keys: HashSet<KeyCode>,
     grabbed: bool,
@@ -142,8 +155,9 @@ impl App {
     fn pick(&mut self) {
         // Sphere-trace the relief along the crosshair ray (step = 0.6 × height above
         // the relief, safe for slopes up to ~50°), then take the nearest lattice corner.
-        let t = terrain::terrain();
-        let (o, d) = (self.cam.pos, self.cam.fwd());
+        let planet = self.cam.planet;
+        let t = planets::terrain(planet);
+        let (o, d) = (self.cam.local(), self.cam.fwd());
         self.target = None;
         let mut s = 0.0;
         for _ in 0..400 {
@@ -153,7 +167,7 @@ impl App {
             if alt < 1e-4 {
                 let (face, fi, fj) = planet::face_coords(p);
                 let node = planet::face_to_cube(face, fi.round() as i64, fj.round() as i64);
-                self.target = Some(Target { face, node });
+                self.target = Some(Target { planet, face, node });
                 return;
             }
             if r > RADIUS + t.h_max && p.dot(d) > 0.0 {
@@ -165,7 +179,7 @@ impl App {
 
     fn edit(&mut self, key: KeyCode) {
         let Some(t) = &self.target else { return };
-        let Some(lod) = &mut self.lod else { return };
+        let Some(lod) = self.lods.get_mut(t.planet) else { return };
         let f = FACES[t.face];
         let mut d = [0i32; 4];
         match key {
@@ -189,7 +203,8 @@ impl App {
     /// Demo: deform a 13×13 patch of corners under the crosshair (bump + twist), each
     /// corner pushed to its 0.25-voxel limit at most.
     fn demo_edits(&mut self) {
-        let (Some(t), Some(lod)) = (&self.target, &mut self.lod) else { return };
+        let Some(t) = &self.target else { return };
+        let Some(lod) = self.lods.get_mut(t.planet) else { return };
         let f = FACES[t.face];
         let (ci, cj) = (t.node[f.u], t.node[f.v]);
         let mut touched = Vec::new();
@@ -240,7 +255,10 @@ impl App {
             self.demo_edits();
         }
 
-        let (Some(gpu), Some(lod), Some(window)) = (&mut self.gpu, &mut self.lod, &self.window) else { return };
+        let (Some(gpu), Some(window)) = (&mut self.gpu, &self.window) else { return };
+        if self.lods.is_empty() {
+            return;
+        }
         if gpu.needs_resize {
             let s = window.inner_size();
             gpu.resize(s.width, s.height);
@@ -255,10 +273,11 @@ impl App {
             self.sun.advance(dt);
         }
         let sun_d = self.sun.dir();
+        let here = self.cam.planet;
         let sun = sun_d.as_vec3();
         let cascades = shadow::Cascades::new(
             &shadow::ViewParams {
-                pos: self.cam.pos,
+                pos: self.cam.local(),
                 fwd: self.cam.fwd(),
                 tan_half_fov_y: (self.cam.fov_y * 0.5).tan(),
                 aspect: w as f64 / h as f64,
@@ -266,8 +285,10 @@ impl App {
             },
             sun_d,
         );
-        let view = View {
-            pos: self.cam.pos,
+        // Each planet's LOD works in its own frame (camera relative to its centre); only
+        // the camera's planet keeps off-screen tiles as shadow casters.
+        let view_of = |p: usize| View {
+            pos: self.cam.pos - planets::center(p),
             fwd: self.cam.fwd(),
             right: self.cam.right(),
             up: self.cam.up(),
@@ -275,11 +296,45 @@ impl App {
             aspect: w as f64 / h as f64,
             viewport_h: h as f64,
             sun: sun_d,
-            shadow_far: if self.shadows { cascades.far } else { -shadow::TERRAIN_SWEEP },
-            haze: haze::CONDITIONS[self.haze],
+            shadow_far: if self.shadows && p == here { cascades.far } else { -shadow::TERRAIN_SWEEP },
+            haze: planets::haze(p, haze::CONDITIONS[self.haze]),
         };
         let t0 = Instant::now();
-        let n_coarse = lod.update(&view, &mut self.draws, &mut self.slots, &mut self.water);
+        for (p, lod) in self.lods.iter_mut().enumerate() {
+            let part = &mut self.parts[p];
+            part.counts = lod.update(&view_of(p), &mut part.gpu, &mut part.slots, &mut part.water);
+        }
+        // Merge, keeping the order the GPU expects: plain on-screen tiles of every planet,
+        // then tessellated ones, then shadow-only ones. `index[p][i]`: merged position.
+        self.draws.clear();
+        self.slots.clear();
+        self.water.clear();
+        let mut index: [Vec<u32>; planets::COUNT] = Default::default();
+        for (p, part) in self.parts.iter().enumerate() {
+            index[p] = vec![0; part.gpu.len()];
+        }
+        for range in 0..3 {
+            for (p, part) in self.parts.iter().enumerate() {
+                let (nc, ns) = part.counts;
+                let r = match range {
+                    0 => 0..nc,
+                    1 => nc..ns,
+                    _ => ns..part.gpu.len(),
+                };
+                for i in r {
+                    index[p][i] = self.draws.len() as u32;
+                    self.draws.push(part.gpu[i]);
+                    self.slots.push(part.slots[i]);
+                }
+            }
+        }
+        for (p, part) in self.parts.iter().enumerate() {
+            self.water.extend(part.water.iter().map(|&i| index[p][i as usize]));
+        }
+        let n_coarse: usize = self.parts.iter().map(|p| p.counts.0).sum();
+        let n_screen: usize = self.parts.iter().map(|p| p.counts.1).sum();
+        let lod = &self.lods[here];
+        let view = view_of(planets::EARTH);
         self.lod_us += t0.elapsed().as_secs_f64() * 1e6;
         if self.args.bench > 0 && self.frame == self.args.bench {
             let secs = (now - self.bench_start).as_secs_f64();
@@ -300,31 +355,35 @@ impl App {
             list.clear();
             if self.shadows {
                 for (i, (_, (center, r), _)) in lod.drawn.iter().enumerate() {
-                    if cascades.covers(c, *center - self.cam.pos, *r) {
-                        list.push(i as u32);
+                    if cascades.covers(c, *center - self.cam.local(), *r) {
+                        list.push(index[here][i]);
                     }
                 }
             }
         }
-        let n = gpu.upload(&self.draws, &self.slots, &self.water, n_coarse, &self.shadow_lists);
+        let n = gpu.upload(&self.draws, &self.slots, &self.water, (n_coarse, n_screen), &self.shadow_lists);
+        // Trees and rocks grow on Earth only (Earth frame = world frame).
+        let earth = &self.lods[planets::EARTH];
         gpu.upload_shadows(&cascades.ubo(self.shadows, &haze::CONDITIONS[self.haze]));
         if let Some(t) = &mut self.trees {
             let reach = if self.shadows { cascades.reach } else { [-1.0; shadow::CASCADES] };
-            t.update(&view, &lod.drawn, lod.sea_level, &reach, &mut self.tree_inst, &mut self.tree_buckets);
+            let reach = if here == planets::EARTH { reach } else { [-1.0; shadow::CASCADES] };
+            t.update(&view, &earth.drawn, earth.sea_level, &reach, &mut self.tree_inst, &mut self.tree_buckets);
             gpu.upload_tree_instances(&self.tree_inst, &self.tree_buckets);
         }
         if let Some(r) = &mut self.rocks {
             let reach = if self.shadows { cascades.reach } else { [-1.0; shadow::CASCADES] };
-            r.update(&view, &lod.drawn, lod.sea_level, &reach, &mut self.rock_inst, &mut self.rock_buckets);
+            let reach = if here == planets::EARTH { reach } else { [-1.0; shadow::CASCADES] };
+            r.update(&view, &earth.drawn, earth.sea_level, &reach, &mut self.rock_inst, &mut self.rock_buckets);
             gpu.upload_rock_instances(&self.rock_inst, &self.rock_buckets);
         }
 
         let target = match &self.target {
             Some(t) => {
-                let off = lod.edits.read().unwrap().get(t.node, 0);
+                let off = self.lods[t.planet].edits.read().unwrap().get(t.node, 0);
                 let dir = planet::node_dir(t.node, None);
-                let p = planet::surface_position(t.node, dir, terrain::terrain().height(dir, 2.0 * VOXEL), off);
-                let rel = (p - self.cam.pos).as_vec3();
+                let p = planet::surface_position(t.node, dir, planets::terrain(t.planet).height(dir, 2.0 * VOXEL), off);
+                let rel = (planets::center(t.planet) + p - self.cam.pos).as_vec3();
                 [rel.x, rel.y, rel.z, (VOXEL * 0.12) as f32]
             }
             None => [0.0; 4],
@@ -333,7 +392,7 @@ impl App {
             view_proj: self.cam.view_proj(w as f32 / h as f32).to_cols_array_2d(),
             sun_dir: [sun.x, sun.y, sun.z, self.start.elapsed().as_secs_f32()], // w: time (waves)
             target,
-            params: [w as f32, h as f32, self.grid as f32, lod.sea_level as f32],
+            params: [w as f32, h as f32, self.grid as f32, self.lods[planets::EARTH].sea_level as f32],
             cam_pos: [self.cam.pos.x as f32, self.cam.pos.y as f32, self.cam.pos.z as f32, RADIUS as f32],
         };
         let tan_y = (self.cam.fov_y * 0.5).tan() as f32;
@@ -344,7 +403,7 @@ impl App {
             fwd: [f.x, f.y, f.z, camera::NEAR],
             cam_pos: [push.cam_pos[0], push.cam_pos[1], push.cam_pos[2], push.sun_dir[3]], // w: time (wind)
             sun: [sun.x, sun.y, sun.z, self.args.clouds],
-            params: [w as f32, h as f32, RADIUS as f32, lod.sea_level as f32],
+            params: [w as f32, h as f32, RADIUS as f32, self.lods[planets::EARTH].sea_level as f32],
             haze: haze::CONDITIONS[self.haze].ubo(),
         };
 
@@ -353,7 +412,8 @@ impl App {
         if let Some(p) = &self.args.screenshot {
             let trees_ready = self.trees.as_ref().is_none_or(|t| t.stats.missing == 0)
                 && self.rocks.as_ref().is_none_or(|r| r.stats.missing == 0);
-            self.idle_frames = if lod.idle() && trees_ready { self.idle_frames + 1 } else { 0 };
+            let idle = self.lods.iter().all(|l| l.idle());
+            self.idle_frames = if idle && trees_ready { self.idle_frames + 1 } else { 0 };
             if self.idle_frames > 5 || self.frame >= self.args.max_frames {
                 shot = Some(p.clone());
             }
@@ -361,6 +421,7 @@ impl App {
             self.want_shot = false;
             shot = Some(PathBuf::from(format!("shot-{}.ppm", self.frame)));
         }
+        let lod = &self.lods[here];
         if let Some(path) = gpu.end_frame(&push, &cloud, n, shot.as_deref()) {
             let s = lod.stats;
             println!(
@@ -384,13 +445,14 @@ impl App {
             let s = lod.stats;
             let edits = lod.edits.read().unwrap().len();
             window.set_title(&format!(
-                "Planète voxel 1/100 · {:.0} fps · alt {} · vitesse ×{:.2} · soleil {:02}:{:02} {:+.0}° ×{}{} · tuiles {} affichées / {} en cache / {} en calcul · niveau min {} · arbres {} · rochers {} · coins déplacés {} · mer {:+.0} m · visibilité {} · LOD {:.0}px · {}",
+                "{} · {:.0} fps · alt {} · vitesse ×{:.2} · soleil {:02}:{:02} {:+.0}° ×{}{} · tuiles {} affichées / {} en cache / {} en calcul · niveau min {} · arbres {} · rochers {} · coins déplacés {} · mer {:+.0} m · visibilité {} · LOD {:.0}px · {}",
+                planets::name(here),
                 self.frames_since_title as f64 / self.title_t,
                 fmt_len(self.cam.altitude()),
                 self.cam.speed_mult,
-                self.sun.local_hour(self.cam.pos) as u32,
-                (self.sun.local_hour(self.cam.pos).fract() * 60.0) as u32,
-                self.sun.elevation(self.cam.pos),
+                self.sun.local_hour(self.cam.local()) as u32,
+                (self.sun.local_hour(self.cam.local()).fract() * 60.0) as u32,
+                self.sun.elevation(self.cam.local()),
                 self.sun.speed,
                 if self.sun.paused { " (pause)" } else { "" },
                 s.drawn,
@@ -400,7 +462,7 @@ impl App {
                 self.trees.as_ref().map_or(0, |t| t.stats.trees),
                 self.rocks.as_ref().map_or(0, |r| r.stats.rocks),
                 edits,
-                lod.sea_level,
+                self.lods[planets::EARTH].sea_level,
                 haze::CONDITIONS[self.haze].name,
                 lod.threshold_px,
                 gpu.gpu_name,
@@ -450,9 +512,15 @@ impl ApplicationHandler for App {
         drop(mats);
         drop(tree_assets);
         println!("GPU: {}", gpu.gpu_name);
-        let lod = unsafe { Lod::new(gpu.arena.ptr as *mut mesh::Vertex, gpu::ARENA_SLOTS) };
+        // The vertex arena is split between the planets.
+        let per = gpu::ARENA_SLOTS / planets::COUNT as u32;
+        let arena = gpu.arena.ptr as *mut mesh::Vertex;
+        self.lods = (0..planets::COUNT)
+            .map(|p| unsafe { Lod::new(arena, p as u32 * per, per, p as u8, planets::terrain(p)) })
+            .collect();
+        // Mars has no ocean.
+        self.lods[planets::MARS].sea_level = -1e9;
         self.gpu = Some(gpu);
-        self.lod = Some(lod);
         self.window = Some(window);
         self.last = Instant::now();
         self.bench_start = self.last;
@@ -497,7 +565,7 @@ impl ApplicationHandler for App {
                         let fwd = code == KeyCode::Period;
                         if self.keys.contains(&KeyCode::ShiftLeft) {
                             // Shift: jump one hour.
-                            let up = self.cam.pos;
+                            let up = self.cam.local();
                             let h = self.sun.local_hour(up) + if fwd { 1.0 } else { -1.0 };
                             self.sun.set_local_hour(up, h);
                         } else {
@@ -518,24 +586,28 @@ impl ApplicationHandler for App {
                     KeyCode::Digit8 => self.cam.preset(8),
                     KeyCode::Digit9 => self.cam.preset(9),
                     KeyCode::Digit0 => self.cam.preset(0),
+                    KeyCode::F1 => self.cam.preset(11),
+                    KeyCode::F2 => self.cam.preset(12),
+                    KeyCode::F3 => self.cam.preset(13),
+                    KeyCode::F4 => self.cam.preset(14),
                     KeyCode::BracketRight | KeyCode::BracketLeft => {
-                        if let Some(l) = &mut self.lod {
+                        if let Some(l) = self.lods.get_mut(planets::EARTH) {
                             let step = if self.keys.contains(&KeyCode::ShiftLeft) { 100.0 } else { 10.0 };
                             l.sea_level += if code == KeyCode::BracketRight { step } else { -step };
                         }
                     }
                     KeyCode::Equal | KeyCode::NumpadAdd => {
-                        if let Some(l) = &mut self.lod {
+                        for l in &mut self.lods {
                             l.threshold_px = (l.threshold_px / 1.25).max(1.0)
                         }
                     }
                     KeyCode::Minus | KeyCode::NumpadSubtract => {
-                        if let Some(l) = &mut self.lod {
+                        for l in &mut self.lods {
                             l.threshold_px = (l.threshold_px * 1.25).min(64.0)
                         }
                     }
                     KeyCode::Backspace => {
-                        if let Some(l) = &mut self.lod {
+                        if let Some(l) = self.lods.get_mut(self.cam.planet) {
                             l.edits.write().unwrap().clear();
                             l.invalidate_all();
                         }
@@ -569,7 +641,7 @@ fn main() {
     cam.preset(args.preset);
     cam.look(0.0, -args.pitch.to_radians());
     let mut sun = sun::Sun::new();
-    sun.set_local_hour(cam.pos, args.sun_hour);
+    sun.set_local_hour(cam.local(), args.sun_hour);
     let el = EventLoop::new().unwrap();
     el.set_control_flow(ControlFlow::Poll);
     let weather = args.haze;
@@ -577,7 +649,8 @@ fn main() {
         args,
         window: None,
         gpu: None,
-        lod: None,
+        lods: Vec::new(),
+        parts: Default::default(),
         cam,
         keys: HashSet::new(),
         grabbed: false,
@@ -610,6 +683,6 @@ fn main() {
     // Drop GPU before the window.
     drop(app.trees.take());
     drop(app.rocks.take());
-    drop(app.lod.take());
+    app.lods.clear();
     drop(app.gpu.take());
 }

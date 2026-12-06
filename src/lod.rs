@@ -15,7 +15,7 @@ use crate::haze::Haze;
 use crate::mesh::{self, BuildInfo, ROOT_LEVEL, TILE_VERTS, TileKey, Vertex};
 use crate::planet::{self, Edits, FACES, N, RADIUS, VOXEL};
 use crate::shadow::TERRAIN_SWEEP;
-use crate::terrain::terrain;
+use crate::terrain::Terrain;
 use crossbeam_channel::{Receiver, Sender};
 use glam::DVec3;
 use rustc_hash::FxHashMap;
@@ -136,8 +136,9 @@ struct Pool {
 }
 
 impl Pool {
-    fn new(count: u32) -> Self {
-        Pool { free: (0..count).rev().collect(), deferred: Vec::new(), count }
+    /// Slots [first, first + count) of the shared arena.
+    fn new(first: u32, count: u32) -> Self {
+        Pool { free: (first..first + count).rev().collect(), deferred: Vec::new(), count }
     }
     fn recycle(&mut self, frame: u64) {
         let free = &mut self.free;
@@ -155,6 +156,8 @@ impl Pool {
 pub struct Lod {
     tiles: FxHashMap<TileKey, Entry>,
     pool: Pool,
+    pub planet: u8,
+    pub terrain: &'static Terrain,
     /// Every quadtree node (all levels, all faces) containing a moved corner: those
     /// regions refine to real voxels; elsewhere voxel borders are interpolated exactly
     /// inside coarser quads anyway.
@@ -181,13 +184,15 @@ impl Lod {
     /// # Safety
     /// `arena` must point to `slot_count * TILE_VERTS` vertices of mapped memory that
     /// outlives this object.
-    pub unsafe fn new(arena: *mut Vertex, slot_count: u32) -> Self {
+    /// `planet`: id written into every tile (shaders pick materials, atmosphere and
+    /// frame from it); `terrain`: that planet's relief; slots [slot_first,
+    /// slot_first + slot_count) of the shared arena belong to this planet.
+    pub unsafe fn new(arena: *mut Vertex, slot_first: u32, slot_count: u32, planet: u8, terrain: &'static Terrain) -> Self {
         let edits = Arc::new(RwLock::new(Edits::default()));
         let (job_tx, job_rx) = crossbeam_channel::unbounded::<Job>();
         let (done_tx, done_rx) = crossbeam_channel::unbounded::<Done>();
         let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).max(1);
         let ptr = SendPtr(arena);
-        let _ = terrain(); // build the octave tables before the workers race for them
         let mut handles = Vec::new();
         for w in 0..workers {
             let rx = job_rx.clone();
@@ -205,7 +210,7 @@ impl Lod {
                             };
                             let info = {
                                 let e = edits.read().unwrap();
-                                mesh::build_tile(job.key, &e, out)
+                                mesh::build_tile(job.key, &e, terrain, out)
                             };
                             let done = Done { key: job.key, slot: job.slot, generation: job.generation, info };
                             if tx.send(done).is_err() {
@@ -218,7 +223,9 @@ impl Lod {
         }
         Lod {
             tiles: FxHashMap::default(),
-            pool: Pool::new(slot_count),
+            pool: Pool::new(slot_first, slot_count),
+            planet,
+            terrain,
             edited: Default::default(),
             job_tx: Some(job_tx),
             workers: handles,
@@ -255,7 +262,7 @@ impl Lod {
         if !self.tiles.contains_key(&key) {
             // Inherit the parent's height range for this quadrant, widened by the
             // relief of octaves too short for the parent to have sampled.
-            let t = terrain();
+            let t = self.terrain;
             let h = if key.level >= ROOT_LEVEL {
                 (t.h_min, t.h_max)
             } else {
@@ -513,7 +520,7 @@ impl Lod {
         let (cx, sx) = (half_x.cos(), half_x.sin());
         let (cy, sy) = (half_y.cos(), half_y.sin());
         let cam_dist = v.pos.length();
-        let occluder = RADIUS + terrain().h_min;
+        let occluder = RADIUS + self.terrain.h_min;
         let ctx = Ctx {
             pos: v.pos,
             planes: [
@@ -563,7 +570,7 @@ impl Lod {
                 offset: (r.center - v.pos).as_vec3().to_array(),
                 step: key.step() as f32,
                 origin: [x0 as i32, y0 as i32],
-                face: key.face as i32,
+                face: key.face as i32 + 8 * self.planet as i32, // shaders: face = z & 7, planet = z >> 3
                 base_vertex: (r.slot as usize * TILE_VERTS) as i32,
                 limit: [(N - x0) as f32, (N - y0) as f32],
                 _pad: [0.0; 2],

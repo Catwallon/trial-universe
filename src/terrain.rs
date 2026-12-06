@@ -1,4 +1,5 @@
-//! Procedural relief at Earth's real (1:1) scale, on the 1/100 planet.
+//! Procedural relief at real (1:1) scale, per planet: Earth-like (continents,
+//! mountains, hills...) or Mars-like (dichotomy, canyons, craters on 11 scales, dunes).
 //!
 //! The planet is 100× smaller than Earth, but the noise is not: mountains are
 //! kilometres high, hills hundreds of metres, rocks decimetres, gravel millimetres.
@@ -20,13 +21,29 @@ use std::sync::OnceLock;
 pub const LAYERS: usize = 6;
 pub type Partials = [f64; LAYERS];
 
+/// Which planet's relief.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Earth,
+    Mars,
+}
+
+/// Octave shape.
+#[derive(Clone, Copy, PartialEq)]
+enum Shape {
+    Perlin,
+    Ridged,
+    /// Impact craters whose diameter is the octave's wavelength (amplitude = depth).
+    Crater,
+}
+
 #[derive(Clone, Copy)]
 struct LayerDef {
     wavelength: f64, // largest wavelength (m)
     amplitude: f64,  // amplitude of the first octave (m)
     octaves: u32,
     gain: f64,
-    ridged: bool,
+    shape: Shape,
 }
 
 /// Layer index constants (order of `DEFS`).
@@ -36,18 +53,37 @@ const HILLS: usize = 2;
 
 const DEFS: [LayerDef; LAYERS] = [
     // Continents / ocean basins: 2000 km → 250 km.
-    LayerDef { wavelength: 2_000_000.0, amplitude: 3000.0, octaves: 4, gain: 0.5, ridged: false },
+    LayerDef { wavelength: 2_000_000.0, amplitude: 3000.0, octaves: 4, gain: 0.5, shape: Shape::Perlin },
     // Mountain ranges (ridged): 120 km → 7.5 km, Alps/Himalaya-class relief.
-    LayerDef { wavelength: 120_000.0, amplitude: 3200.0, octaves: 5, gain: 0.55, ridged: true },
+    LayerDef { wavelength: 120_000.0, amplitude: 3200.0, octaves: 5, gain: 0.55, shape: Shape::Ridged },
     // Hills: 6 km → 375 m.
-    LayerDef { wavelength: 6_000.0, amplitude: 350.0, octaves: 5, gain: 0.5, ridged: false },
+    LayerDef { wavelength: 6_000.0, amplitude: 350.0, octaves: 5, gain: 0.5, shape: Shape::Perlin },
     // Terrain detail: 300 m → 9.4 m.
-    LayerDef { wavelength: 300.0, amplitude: 25.0, octaves: 6, gain: 0.5, ridged: false },
+    LayerDef { wavelength: 300.0, amplitude: 25.0, octaves: 6, gain: 0.5, shape: Shape::Perlin },
     // Rocks / ground: 6 m → 4.7 cm.
-    LayerDef { wavelength: 6.0, amplitude: 0.45, octaves: 7, gain: 0.5, ridged: false },
+    LayerDef { wavelength: 6.0, amplitude: 0.45, octaves: 7, gain: 0.5, shape: Shape::Perlin },
     // Gravel: 3 cm → 3.75 mm.
-    LayerDef { wavelength: 0.03, amplitude: 0.0025, octaves: 4, gain: 0.55, ridged: false },
+    LayerDef { wavelength: 0.03, amplitude: 0.0025, octaves: 4, gain: 0.55, shape: Shape::Perlin },
 ];
+
+/// Mars-like relief, same 1:1 scale. Layer meanings differ from Earth's (see combine).
+const MARS_DEFS: [LayerDef; LAYERS] = [
+    // Hemispheric dichotomy / basins: 2000 km → 250 km.
+    LayerDef { wavelength: 2_000_000.0, amplitude: 3500.0, octaves: 4, gain: 0.5, shape: Shape::Perlin },
+    // Canyon network (ridged, subtracted): 90 km → 5.6 km.
+    LayerDef { wavelength: 90_000.0, amplitude: 2600.0, octaves: 5, gain: 0.55, shape: Shape::Ridged },
+    // Impact craters, diameters 20 km → 1.3 m; depth 5 % of the diameter for the big,
+    // complex ones, 12 % for small simple bowls (walls ~35° at most).
+    LayerDef { wavelength: 20_000.0, amplitude: 1000.0, octaves: 11, gain: 0.0, shape: Shape::Crater },
+    // Hills: 5 km → 20 m.
+    LayerDef { wavelength: 5_000.0, amplitude: 220.0, octaves: 8, gain: 0.5, shape: Shape::Perlin },
+    // Rocky ground: 6 m → 4.7 cm.
+    LayerDef { wavelength: 6.0, amplitude: 0.35, octaves: 7, gain: 0.5, shape: Shape::Perlin },
+    // Dunes (ridged): 60 m → 15 m, only in low ground (see combine).
+    LayerDef { wavelength: 60.0, amplitude: 3.5, octaves: 3, gain: 0.45, shape: Shape::Ridged },
+];
+/// Crater diameter ratio between successive crater octaves.
+const CRATER_STEP: f64 = 0.375;
 
 /// At 1:1 the continental layer (≥ 250 km) barely varies across a 127 km planet: it
 /// mostly decides whether the planet is a piece of ocean floor or of a continent.
@@ -63,12 +99,13 @@ struct Octave {
     wavelength: f64,
     inv_wl: f64,
     amp: f64,
-    ridged: bool,
+    shape: Shape,
     seed: u64,
     offset: DVec3,
 }
 
 pub struct Terrain {
+    pub kind: Kind,
     octaves: Vec<Octave>, // sorted by decreasing wavelength
     bias: f64,
     datum: f64,
@@ -139,6 +176,51 @@ pub fn perlin(p: DVec3, seed: u64) -> f64 {
     lerp(lerp(x00, x10, v), lerp(x01, x11, v), w)
 }
 
+/// Impact craters of diameter `d` around p (planet frame, metres), in units of depth:
+/// -1 at the bottom of the bowl, a raised rim (+0.25) and ejecta fading out to 1.6
+/// radii. At most one crater per cell of a 3D grid of 3 diameters; crater centres sit
+/// in the middle 60 % of their cell, so only the 8 nearest cells can reach p.
+fn crater(p: DVec3, d: f64, seed: u64) -> f64 {
+    const DENSITY: f64 = 0.45;
+    let cs = 3.0 * d;
+    let q = p / cs;
+    let base = q.floor();
+    let f = q - base;
+    let o = [if f.x < 0.5 { -1i64 } else { 1 }, if f.y < 0.5 { -1 } else { 1 }, if f.z < 0.5 { -1 } else { 1 }];
+    let r_planet = p.length();
+    let mut sum = 0.0;
+    for k in 0..8i64 {
+        let c = [
+            base.x as i64 + (k & 1) * o[0],
+            base.y as i64 + ((k >> 1) & 1) * o[1],
+            base.z as i64 + ((k >> 2) & 1) * o[2],
+        ];
+        let h = mix64(seed ^ (c[0] as u64).wrapping_mul(0x9E37_79B1_85EB_CA87)
+            ^ (c[1] as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+            ^ (c[2] as u64).wrapping_mul(0x1656_67B1_9E37_79F9));
+        let u = |s: u32| ((h >> s) & 0xFFFF) as f64 / 65535.0;
+        if u(0) > DENSITY {
+            continue;
+        }
+        let center = DVec3::new(c[0] as f64 + 0.2 + 0.6 * u(16), c[1] as f64 + 0.2 + 0.6 * u(32), c[2] as f64 + 0.2 + 0.6 * u(48));
+        let on_sphere = (center * cs).normalize() * r_planet;
+        let rel = 0.6 + 0.6 * ((h >> 8) & 0xFF) as f64 / 255.0; // radius / (d / 2)
+        let r = 0.5 * d * rel;
+        let x = (p - on_sphere).length() / r;
+        if x >= 1.6 {
+            continue;
+        }
+        let prof = if x < 1.0 {
+            (x * x - 1.0) + 0.25 * x.powi(4)
+        } else {
+            let t = ((x - 1.0) / 0.6).clamp(0.0, 1.0);
+            0.25 * (1.0 - t * t * (3.0 - 2.0 * t)) / (x * x)
+        };
+        sum += prof * rel;
+    }
+    sum
+}
+
 #[inline(always)]
 fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
@@ -146,46 +228,64 @@ fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
 }
 
 impl Terrain {
-    fn new() -> Self {
+    fn new(kind: Kind) -> Self {
+        let (defs, seed) = match kind {
+            Kind::Earth => (&DEFS, SEED),
+            Kind::Mars => (&MARS_DEFS, SEED ^ 0x4D41_5253),
+        };
         let mut octaves = Vec::new();
         let mut n = 0u64;
-        for (layer, d) in DEFS.iter().enumerate() {
+        for (layer, d) in defs.iter().enumerate() {
             let (mut wl, mut amp) = (d.wavelength, d.amplitude);
             for _ in 0..d.octaves {
                 n += 1;
-                let s = mix64(SEED ^ n.wrapping_mul(0x2545_F491_4F6C_DD1D));
+                let s = mix64(seed ^ n.wrapping_mul(0x2545_F491_4F6C_DD1D));
                 let o = |k: u64| (mix64(s ^ k) >> 11) as f64 / (1u64 << 53) as f64 * 1000.0;
                 octaves.push(Octave {
                     layer,
                     wavelength: wl,
                     inv_wl: 1.0 / wl,
                     amp,
-                    ridged: d.ridged,
+                    shape: d.shape,
                     seed: s,
                     offset: DVec3::new(o(1), o(2), o(3)),
                 });
-                wl *= 0.5;
-                amp *= d.gain;
+                if d.shape == Shape::Crater {
+                    wl *= CRATER_STEP;
+                    // Big complex craters are shallow, small simple ones deep.
+                    amp = wl * if wl > 4000.0 { 0.05 } else { 0.12 };
+                } else {
+                    wl *= 0.5;
+                    amp *= d.gain;
+                }
             }
         }
         octaves.sort_by(|a, b| b.wavelength.total_cmp(&a.wavelength));
-        let sum = |l: usize| octaves.iter().filter(|o| o.layer == l).map(|o| o.amp).sum::<f64>();
-        let rest: f64 = (HILLS..LAYERS).map(sum).sum();
-        let mountains = sum(MOUNTAINS);
-        let mut t = Terrain { octaves, bias: 0.0, datum: 0.0, h_min: 0.0, h_max: 0.0 };
+        let mut t = Terrain { kind, octaves, bias: 0.0, datum: 0.0, h_min: 0.0, h_max: 0.0 };
         let n = 512;
         let mean = (0..n).map(|i| t.partials(fib(i, n), 1e9, 0.0, f64::INFINITY)[CONTINENTS]).sum::<f64>() / n as f64;
-        t.bias = CONTINENT_LEVEL - mean;
-        let cont = |i: usize| t.partials(fib(i, n), 1e9, 0.0, f64::INFINITY)[CONTINENTS] + t.bias;
-        let (lo, hi) = (0..n).map(cont).fold((f64::MAX, f64::MIN), |a, c| (a.0.min(c), a.1.max(c)));
-        // Bounds: continental extremes over the planet (+ margin for unsampled spots).
+        t.bias = match kind {
+            Kind::Earth => CONTINENT_LEVEL - mean,
+            Kind::Mars => -mean,
+        };
+        let base = |i: usize| t.partials(fib(i, n), 1e9, 0.0, f64::INFINITY)[CONTINENTS] + t.bias;
+        let (lo, hi) = (0..n).map(base).fold((f64::MAX, f64::MIN), |a, c| (a.0.min(c), a.1.max(c)));
+        // Datum: altitude 0 at the 30th percentile of the relief (sea level on Earth).
         let m = 4096;
         let mut hs: Vec<f64> = (0..m).map(|i| t.height(fib(i, m), 50.0)).collect();
         hs.sort_by(f64::total_cmp);
         t.datum = hs[(OCEAN_FRACTION * m as f64) as usize];
-        t.h_max = hi + 200.0 + mountains + rest - t.datum;
+        // Bounds: large-scale extremes over the planet (+ margin) plus every other layer.
+        let sum = |l: usize| t.octaves.iter().filter(|o| o.layer == l).map(|o| o.amp * t.shape_amp(o.shape)).sum::<f64>();
+        let rest: f64 = (MOUNTAINS..LAYERS).map(sum).sum();
+        t.h_max = hi + 200.0 + rest - t.datum;
         t.h_min = lo - 200.0 - rest - t.datum;
         t
+    }
+
+    /// Peak value of one octave shape, in units of its amplitude.
+    fn shape_amp(&self, s: Shape) -> f64 {
+        if s == Shape::Crater { 1.25 * 1.2 } else { 1.0 }
     }
 
     /// Per-layer sums of the octaves with wavelength in [lo, hi), skipping those
@@ -202,24 +302,36 @@ impl Terrain {
                 break; // sorted: everything after is shorter
             }
             let w = smoothstep(min_wl, 2.0 * min_wl, o.wavelength);
-            let n = perlin(p * o.inv_wl + o.offset, o.seed);
-            let v = if o.ridged {
-                let r = 1.0 - n.abs();
-                r * r
-            } else {
-                n
+            let v = match o.shape {
+                Shape::Perlin => perlin(p * o.inv_wl + o.offset, o.seed),
+                Shape::Ridged => {
+                    let r = 1.0 - perlin(p * o.inv_wl + o.offset, o.seed).abs();
+                    r * r
+                }
+                Shape::Crater => crater(p, o.wavelength, o.seed),
             };
             out[o.layer] += v * o.amp * w;
         }
         out
     }
 
-    /// Layers → height (m). Mountains and hills are stronger on land.
+    /// Layers → height (m).
     #[inline]
     pub fn combine(&self, p: &Partials) -> f64 {
-        let cont = p[CONTINENTS] + self.bias;
-        let land = smoothstep(-200.0, 800.0, cont);
-        cont + p[MOUNTAINS] * (0.35 + 0.65 * land) + p[HILLS] * (0.5 + 0.5 * land) + p[3] + p[4] + p[5] - self.datum
+        match self.kind {
+            Kind::Earth => {
+                // Mountains and hills are stronger on land.
+                let cont = p[CONTINENTS] + self.bias;
+                let land = smoothstep(-200.0, 800.0, cont);
+                cont + p[MOUNTAINS] * (0.35 + 0.65 * land) + p[HILLS] * (0.5 + 0.5 * land) + p[3] + p[4] + p[5] - self.datum
+            }
+            Kind::Mars => {
+                // Canyons cut into the plains; dunes gather in low ground and crater floors.
+                let base = p[0] + self.bias - 0.6 * p[1];
+                let low = smoothstep(-200.0, -1500.0, base).max(smoothstep(-5.0, -60.0, p[2]));
+                base + p[2] + p[3] + p[4] + p[5] * low - self.datum
+            }
+        }
     }
 
     /// Height above the reference sphere (m) with every octave ≥ `min_wl`.
@@ -229,7 +341,7 @@ impl Terrain {
 
     /// Upper bound of the relief carried by octaves shorter than `wl`.
     pub fn amplitude_below(&self, wl: f64) -> f64 {
-        self.octaves.iter().filter(|o| o.wavelength < wl).map(|o| o.amp).sum()
+        self.octaves.iter().filter(|o| o.wavelength < wl).map(|o| o.amp * self.shape_amp(o.shape)).sum()
     }
 
     /// Shortest wavelength whose octaves (and all longer ones) can be interpolated
@@ -238,8 +350,10 @@ impl Terrain {
         let mut err = 0.0;
         let mut split = f64::INFINITY;
         for o in &self.octaves {
-            let k = std::f64::consts::PI * span * o.inv_wl;
-            err += o.amp * k * k * 0.5;
+            // A crater rim is much sharper than a sinusoid of its diameter.
+            let sharp = if o.shape == Shape::Crater { 6.0 } else { 1.0 };
+            let k = std::f64::consts::PI * span * o.inv_wl * sharp;
+            err += o.amp * self.shape_amp(o.shape) * k * k * 0.5;
             if err > 1e-5 {
                 break;
             }
@@ -257,9 +371,18 @@ pub fn fib(i: usize, n: usize) -> DVec3 {
     DVec3::new(r * a.cos(), r * a.sin(), z)
 }
 
+/// Earth's relief (the home planet).
 pub fn terrain() -> &'static Terrain {
-    static T: OnceLock<Terrain> = OnceLock::new();
-    T.get_or_init(Terrain::new)
+    terrain_of(Kind::Earth)
+}
+
+pub fn terrain_of(kind: Kind) -> &'static Terrain {
+    static EARTH: OnceLock<Terrain> = OnceLock::new();
+    static MARS: OnceLock<Terrain> = OnceLock::new();
+    match kind {
+        Kind::Earth => EARTH.get_or_init(|| Terrain::new(Kind::Earth)),
+        Kind::Mars => MARS.get_or_init(|| Terrain::new(Kind::Mars)),
+    }
 }
 
 #[cfg(test)]
@@ -306,6 +429,38 @@ mod tests {
         let d1 = (d0 * RADIUS + DVec3::new(0.0025, 0.0, 0.0)).normalize();
         let dh = (t.height(d0, 0.005) - t.height(d1, 0.005)).abs();
         assert!(dh < 0.02, "dh = {dh}");
+    }
+
+    #[test]
+    fn mars_has_craters_and_relief() {
+        let t = terrain_of(Kind::Mars);
+        let (mut lo, mut hi) = (f64::MAX, f64::MIN);
+        for i in 0..2000 {
+            let h = t.height(fib(i, 2000), 50.0);
+            assert!(h >= t.h_min && h <= t.h_max, "{h} not in {}..{}", t.h_min, t.h_max);
+            lo = lo.min(h);
+            hi = hi.max(h);
+        }
+        assert!(hi - lo > 1000.0, "range {lo}..{hi}");
+        // Somewhere a crater bowl: walking across a few km finds a dip of tens of metres.
+        let d = fib(77, 2000);
+        let e = d.cross(DVec3::Y).normalize();
+        let prof: Vec<f64> = (0..400).map(|k| t.height((d + e * (k as f64 * 25.0 / RADIUS)).normalize(), 50.0)).collect();
+        let span = prof.iter().cloned().fold(f64::MIN, f64::max) - prof.iter().cloned().fold(f64::MAX, f64::min);
+        assert!(span > 20.0, "flat transect: {span} m");
+    }
+
+    #[test]
+    fn mars_split_is_additive() {
+        let t = terrain_of(Kind::Mars);
+        let d = DVec3::new(-0.4, 0.2, 0.7).normalize();
+        let s = t.split_wavelength(8.0);
+        let a = t.partials(d, 0.5, 0.0, s);
+        let b = t.partials(d, 0.5, s, f64::INFINITY);
+        let full = t.partials(d, 0.5, 0.0, f64::INFINITY);
+        for l in 0..LAYERS {
+            assert!((a[l] + b[l] - full[l]).abs() < 1e-9);
+        }
     }
 
     #[test]

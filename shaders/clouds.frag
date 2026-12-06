@@ -1,6 +1,6 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
-// Volumetric clouds, drawn last over the finished (tone-mapped) frame, blended with
+// Volumetric clouds (Earth), drawn last over the finished (tone-mapped) frame, blended with
 // premultiplied alpha. Along each pixel's view ray, in the planet frame:
 //
 //   camera ──air── clouds ──air── scene (terrain, water, sky: already in the target)
@@ -39,7 +39,6 @@ layout(push_constant) uniform PC {
 
 layout(location = 0) out vec4 outColor;
 
-#define ATM_R pc.params.z
 #define HAZE pc.haze // no frame uniforms in this pass
 #include "common.glsl"
 #include "atmosphere.glsl"
@@ -177,10 +176,10 @@ vec4 marchClouds(vec3 ro, vec3 rd, float tEnd, float jitter, out float tAvg) {
     float mu = dot(rd, L);
     vec3 entry = ro + rd * t0;
     vec3 up = normalize(entry);
-    vec3 sunE = PI * SUN_SPACE * sunTransmittance(entry + up * 1500.0, L);
+    vec3 sunE = PI * SUN_SPACE * sunTransmittance(EARTH_ATMO, entry + up * 1500.0, L);
     // Ambient: sky light from above (zenith radiance, a bit more for the brighter
     // horizon) and light bounced off the ground from below.
-    vec3 sky = skyRadiance(entry, up, L, 12, 0.5) * 1.2;
+    vec3 sky = skyRadiance(EARTH_ATMO, entry, up, L, 12, 0.5) * 1.2;
     vec3 ground = sunE * max(dot(up, L), 0.0) * 0.25 / PI;
 
     float T = 1.0, wsum = 0.0;
@@ -258,7 +257,7 @@ void main() {
         float s = cloudShadow(p);
         if (s < 0.999) {
             bool water = abs(length(p) - R - pc.params.w) < 1.5;
-            vec3 tr = segTransmittance(ro, p);
+            vec3 tr = segTransmittance(EARTH_ATMO, ro, p);
             keep = mix(1.0, mix(water ? 0.6 : 0.2, 1.0, s), dot(tr, vec3(0.2126, 0.7152, 0.0722)));
         }
     }
@@ -272,9 +271,11 @@ void main() {
     if (alpha > 0.001) {
         // HDR in front of the scene: air up to the clouds, the clouds, then the air
         // behind them (part of the scene already) is dimmed by the clouds.
-        vec3 ins, tr;
-        atmosphere(ro, rd, tAvg, L, 16, jitter, ins, tr);
-        vec3 front = ins * alpha + tr * cl.rgb;
+        // Earth's air first, then Mars' (when the clouds are seen from there).
+        vec3 ins, tr, insM, trM;
+        atmosphere(EARTH_ATMO, ro, rd, tAvg, L, 16, jitter, ins, tr);
+        atmosphere(MARS_ATMO, ro - MARS_CENTER, rd, tAvg, L, 8, jitter, insM, trM);
+        vec3 front = insM * alpha + trM * (ins * alpha + tr * cl.rgb);
         // Over the tone-mapped scene: map the cloud layer's own radiance, then weigh it
         // by its opacity (premultiplied over).
         col = aces(front / alpha) * alpha + (jitter - 0.5) / 255.0 * alpha;

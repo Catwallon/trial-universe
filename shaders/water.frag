@@ -35,7 +35,6 @@ layout(set = 0, binding = 17) uniform sampler2D sceneDepth;
 
 layout(location = 0) out vec4 outColor;
 
-#define ATM_R pc.camPos.w
 #include "common.glsl"
 #include "atmosphere.glsl"
 #include "shadow.glsl"
@@ -147,7 +146,7 @@ void main() {
     // skylight fading through twilight (as on the terrain).
     vec3 world = pc.camPos.xyz + vRel;
     float jitter = ign(gl_FragCoord.xy);
-    vec3 sunC = SUN_SPACE * sunTransmittance(world, L);
+    vec3 sunC = SUN_SPACE * sunTransmittance(EARTH_ATMO, world, L);
     float daylight = smoothstep(-0.12, 0.25, sunUp);
     float shade = sunShadow(vFlat, up, L, gl_FragCoord.xy);
     vec3 skyPos = world + up * 0.5;
@@ -190,7 +189,7 @@ void main() {
         vec3 R = reflect(-V, N);
         float rUp = dot(R, up);
         if (rUp < 0.01) R = normalize(R + up * (0.01 - rUp));
-        vec3 refl = skyRadiance(skyPos, R, L, 8, jitter);
+        vec3 refl = skyRadiance(EARTH_ATMO, skyPos, R, L, 8, jitter);
         vec2 huv;
         // Only where the reflection weighs enough to be seen (grazing views).
         if (F > 0.05 && traceSSR(P, R, huv)) {
@@ -280,7 +279,7 @@ void main() {
             float F = F0 + (1.0 - F0) * pow(1.0 - cosT, 5.0);
             // What is above the water: on screen (land, or the sky pass) when the bent
             // ray lands there, else the atmosphere.
-            vec3 above = skyRadiance(skyPos, Rt, L, 8, jitter) + sunC * shade * 40.0 * pow(max(dot(Rt, L), 0.0), 2000.0);
+            vec3 above = skyRadiance(EARTH_ATMO, skyPos, Rt, L, 8, jitter) + sunC * shade * 40.0 * pow(max(dot(Rt, L), 0.0), 2000.0);
             vec3 s = project(P + Rt * 30.0);
             if (s.z > NEAR_M && onScreen(s.xy) && !underSea(s.xy, 0.0)) above = sceneC(s.xy);
             col = mix(above, inscat, F);
@@ -290,11 +289,10 @@ void main() {
         // Underwater stretch between the camera and the surface.
         vec3 T = exp(-WATER_EXT * dist);
         col = col * T + inscat * (1.0 - T);
-    } else if (dist > 30.0) {
-        // Aerial perspective: air between the camera and the sea.
-        vec3 ins, tr;
-        atmosphere(pc.camPos.xyz, -V, dist, L, int(clamp(dist / 2000.0, 4.0, 12.0)), jitter, ins, tr);
-        col = col * tr + ins;
+    } else {
+        // Aerial perspective: air between the camera and the sea (and Mars' air, when
+        // the sea is seen from there).
+        col = aerial(col, pc.camPos.xyz, P, EARTH, L, jitter);
     }
 
     // Skirts only plug LOD cracks seen from above; from below they would be curtains.

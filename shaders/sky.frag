@@ -15,7 +15,6 @@ layout(push_constant) uniform PC {
 
 layout(location = 0) out vec4 outColor;
 
-#define ATM_R pc.camPos.w
 #include "common.glsl"
 #include "atmosphere.glsl"
 
@@ -57,26 +56,46 @@ vec3 stars(vec3 d, float pixAngle) {
 
 void main() {
     vec3 v = normalize(vDir);
-    vec3 c = pc.camPos.xyz;
+    vec3 cw = pc.camPos.xyz; // world (= Earth) frame
     vec3 l = pc.sunDir.xyz;
     float jitter = ign(gl_FragCoord.xy);
 
-    vec2 g = raySphere(c, v, ATM_R);
-    bool ground = g.x > 0.0;
-    vec3 ins, tr;
-    atmosphere(c, v, ground ? g.x : 1e30, l, 24, jitter, ins, tr);
-    vec3 col = ins;
+    // Nearest solid ground along the ray, on either planet.
+    float tg = 1e30;
+    int gp = -1;
+    for (int p = 0; p < 2; p++) {
+        Atmo a = atmoOf(p);
+        vec2 g = raySphere(cw - a.center, v, a.R);
+        if (g.x > 0.0 && g.x < tg) {
+            tg = g.x;
+            gp = p;
+        }
+    }
 
-    if (ground) {
+    // Each planet's air along the ray up to that ground; composed far to near.
+    vec3 ins[2], tr[2];
+    float entry[2];
+    float skyLum = 0.0;
+    for (int p = 0; p < 2; p++) {
+        Atmo a = atmoOf(p);
+        vec3 c = cw - a.center;
+        vec2 ts = raySphere(c, v, a.R + a.top);
+        entry[p] = ts.y > 0.0 ? max(ts.x, 0.0) : 1e31;
+        bool inside = length(c) < a.R + a.top;
+        atmosphere(a, c, v, tg, l, inside ? 24 : 12, jitter, ins[p], tr[p]);
+        skyLum += dot(ins[p], vec3(0.2126, 0.7152, 0.0722));
+    }
+
+    vec3 col;
+    if (gp >= 0) {
         // Only seen through gaps in the terrain while it streams in: plain lit ground.
-        vec3 p = c + v * g.x, n = normalize(p);
-        col += tr * vec3(0.08, 0.09, 0.06) * SUN_SPACE * max(dot(n, l), 0.0) * sunTransmittance(p, l);
+        Atmo a = atmoOf(gp);
+        vec3 p = cw - a.center + v * tg, n = normalize(p);
+        vec3 base = gp == MARS ? vec3(0.20, 0.10, 0.06) : vec3(0.08, 0.09, 0.06);
+        col = base * SUN_SPACE * max(dot(n, l), 0.0) * sunTransmittance(a, p, l);
     } else {
         float pixAngle = max(length(dFdx(v)), length(dFdy(v)));
-        // Stars drown in the daylight sky (eye adaptation): only visible where the
-        // air in front of them is dark, i.e. from high up or in the planet's shadow.
-        float skyLum = dot(ins, vec3(0.2126, 0.7152, 0.0722));
-        vec3 space = stars(v, pixAngle) * (1.0 - smoothstep(0.002, 0.03, skyLum));
+        vec3 space = stars(v, pixAngle);
         // Sun disc with limb darkening; radiance = irradiance / solid angle. Bright
         // enough to show through any daylight sky.
         float cs = dot(v, l);
@@ -88,12 +107,21 @@ void main() {
             float limb = 1.0 - 0.6 * (1.0 - sqrt(max(1.0 - x * x, 0.0)));
             space += disc * limb * SUN_SPACE / (R * R) * 0.02;
         }
-        col += tr * space;
+        // Stars drown in the daylight sky (eye adaptation): only visible where the
+        // air in front of them is dark, i.e. from high up or in the planet's shadow.
+        space *= 1.0 - smoothstep(0.002, 0.03, skyLum);
+        col = space;
+    }
+    int far = entry[0] > entry[1] ? 0 : 1;
+    col = col * tr[far] + ins[far];
+    col = col * tr[1 - far] + ins[1 - far];
+    if (gp < 0) {
         // Glare (light scattered in the eye / lens): a bright core and a wide halo
         // around the sun, from the ground as from space, dimmed and reddened by the air
-        // toward the sun, gone once the planet hides it.
+        // toward the sun (both planets'), gone once a planet hides it.
+        float rad = acos(clamp(dot(v, l), -1.0, 1.0));
         float glare = 0.6 * exp(-rad / 0.012) + 0.05 * exp(-rad / 0.1) + 0.006 * exp(-rad / 0.5);
-        col += SUN_SPACE * sunTransmittance(c, l) * glare;
+        col += SUN_SPACE * sunTransmittance(EARTH_ATMO, cw, l) * sunTransmittance(MARS_ATMO, cw - MARS_CENTER, l) * glare;
     }
 
     col = aces(col);
