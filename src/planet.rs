@@ -85,17 +85,15 @@ fn is_boundary(x: i64) -> bool {
     x == 0 || x == N
 }
 
-/// World position (planet-centred, metres, f64) of a lattice node, with optional
-/// corner offset `[dX, dY, dZ, dR]` (quantised units of `Q` cells).
-pub fn node_position(c: [i64; 3], k: i32, off: Option<[i8; 4]>) -> DVec3 {
+/// Unit direction of a lattice node, with an optional lateral corner offset
+/// `[dX, dY, dZ]` (units of `Q` cells, cube axes).
+pub fn node_dir(c: [i64; 3], lat: Option<[i8; 3]>) -> DVec3 {
     let mut f = [c[0] as f64, c[1] as f64, c[2] as f64];
-    let mut dr = 0.0;
-    if let Some(o) = off {
+    if let Some(o) = lat {
         let b = [is_boundary(c[0]), is_boundary(c[1]), is_boundary(c[2])];
         for a in 0..3 {
             f[a] += o[a] as f64 * Q;
         }
-        dr = o[3] as f64 * Q;
         // A corner pushed past a cube edge continues onto the neighbouring face.
         for a in 0..3 {
             let e = if f[a] > NF {
@@ -118,11 +116,43 @@ pub fn node_position(c: [i64; 3], k: i32, off: Option<[i8; 4]>) -> DVec3 {
             }
         }
     }
-    let d = DVec3::new(warp(f[0]), warp(f[1]), warp(f[2])).normalize();
-    d * (RADIUS + (k as f64 + dr) * VOXEL)
+    DVec3::new(warp(f[0]), warp(f[1]), warp(f[2])).normalize()
+}
+
+/// World position (planet-centred, metres, f64) of a lattice node at radial layer k,
+/// with optional corner offset `[dX, dY, dZ, dR]` (units of `Q` cells).
+#[cfg(test)]
+pub fn node_position(c: [i64; 3], k: i64, off: Option<[i8; 4]>) -> DVec3 {
+    let lat = off.map(|o| [o[0], o[1], o[2]]);
+    let dr = off.map_or(0.0, |o| o[3] as f64 * Q);
+    node_dir(c, lat) * (RADIUS + (k as f64 + dr) * VOXEL)
+}
+
+/// Surface corner position: the lattice follows the relief, so the corner of node `c`
+/// sits at relief height `h` (m) along its direction. User edits move it by up to
+/// ±0.25 cell on each axis on top of that.
+pub fn surface_position(c: [i64; 3], dir: DVec3, h: f64, edit: Option<[i8; 4]>) -> DVec3 {
+    match edit {
+        Some(o) => {
+            let dir = if o[0] != 0 || o[1] != 0 || o[2] != 0 { node_dir(c, Some([o[0], o[1], o[2]])) } else { dir };
+            dir * (RADIUS + h + o[3] as f64 * Q * VOXEL)
+        }
+        None => dir * (RADIUS + h),
+    }
+}
+
+/// Continuous face coordinates of a direction: (face, i, j) in cells.
+pub fn face_coords(p: DVec3) -> (usize, f64, f64) {
+    let a = p.abs();
+    let n = if a.x >= a.y && a.x >= a.z { 0 } else if a.y >= a.z { 1 } else { 2 };
+    let face = n * 2 + (p[n] < 0.0) as usize;
+    let f = FACES[face];
+    let g = |ax: usize| ((p[ax] / a[n]).atan() / FRAC_PI_4 + 1.0) * 0.5 * NF;
+    (face, g(f.u), g(f.v))
 }
 
 /// Nearest surface node to a direction. Returns (face, cube coords).
+#[cfg(test)]
 pub fn nearest_node(p: DVec3) -> (usize, [i64; 3]) {
     let a = p.abs();
     let n = if a.x >= a.y && a.x >= a.z { 0 } else if a.y >= a.z { 1 } else { 2 };
@@ -148,8 +178,8 @@ pub struct NodeKey {
 
 impl NodeKey {
     #[inline(always)]
-    pub fn new(c: [i64; 3], k: i32) -> Self {
-        NodeKey { c: [c[0] as u32, c[1] as u32, c[2] as u32], k }
+    pub fn new(c: [i64; 3], k: i64) -> Self {
+        NodeKey { c: [c[0] as u32, c[1] as u32, c[2] as u32], k: k as i32 }
     }
 }
 
@@ -169,19 +199,19 @@ impl Edits {
         self.map.len()
     }
     #[inline(always)]
-    pub fn get(&self, c: [i64; 3], k: i32) -> Option<[i8; 4]> {
+    pub fn get(&self, c: [i64; 3], k: i64) -> Option<[i8; 4]> {
         self.map.get(&NodeKey::new(c, k)).copied()
     }
     pub fn clear(&mut self) {
         self.map.clear();
     }
-    pub fn reset(&mut self, c: [i64; 3], k: i32) {
+    pub fn reset(&mut self, c: [i64; 3], k: i64) {
         self.map.remove(&NodeKey::new(c, k));
     }
 
     /// Move a corner by `delta` (units of Q, cube axes X,Y,Z + radial), clamped so the
     /// 1.5× stretch limit always holds.
-    pub fn nudge(&mut self, c: [i64; 3], k: i32, delta: [i32; 4]) {
+    pub fn nudge(&mut self, c: [i64; 3], k: i64, delta: [i32; 4]) {
         let key = NodeKey::new(c, k);
         let cur = self.map.get(&key).copied().unwrap_or([0; 4]);
         let nb = (0..3).filter(|&a| is_boundary(c[a])).count();

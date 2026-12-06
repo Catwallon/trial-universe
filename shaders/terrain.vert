@@ -15,12 +15,15 @@ layout(push_constant) uniform PC {
     vec4 sunDir;
     vec4 target;   // xyz: picked corner relative to camera, w: highlight radius
     vec4 params;   // xy: viewport size, z: grid on/off, w: voxel size (m)
+    vec4 camPos;   // xyz: camera in planet frame (f32: colouring only), w: radius
 } pc;
 
 layout(location = 0) out vec3 vRel;
 layout(location = 1) out vec3 vNormal;
 layout(location = 2) out vec2 vGrid;
 layout(location = 3) flat out ivec3 vOriginFace;
+layout(location = 4) out float vAlt;
+layout(location = 5) out vec3 vUp;
 
 const int GRID_V = 33;
 const int GRID_VERTS = GRID_V * GRID_V;
@@ -51,5 +54,8 @@ void main() {
     vRel = rel;
     vNormal = octDecode(inNormalOct);
     vOriginFace = t.originFaceBase.xyz;
+    vec3 world = rel + pc.camPos.xyz;
+    vAlt = length(world) - pc.camPos.w;
+    vUp = normalize(world);
     gl_Position = pc.viewProj * vec4(rel, 1.0);
 }

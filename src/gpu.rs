@@ -21,6 +21,7 @@ pub struct Push {
     pub sun_dir: [f32; 4],
     pub target: [f32; 4],
     pub params: [f32; 4],
+    pub cam_pos: [f32; 4], // xyz camera (planet frame, f32 is enough for colouring), w radius
 }
 
 pub struct Buffer {
@@ -69,7 +70,6 @@ pub struct Gpu {
     frames: Vec<Frame>,
     index_buf: Buffer,
     pub arena: Buffer,
-    index_count: u32,
     mdi: bool,
     frame_idx: usize,
     pub needs_resize: bool,
@@ -195,7 +195,6 @@ impl Gpu {
                 frames: vec![],
                 index_buf: Buffer { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut() },
                 arena: Buffer { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut() },
-                index_count: 0,
                 mdi,
                 frame_idx: 0,
                 needs_resize: false,
@@ -204,18 +203,24 @@ impl Gpu {
             };
             let size = window.inner_size();
             gpu.create_swapchain(size.width, size.height);
-            gpu.create_pipeline();
-
+            let coarse_attrs = [
+                vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R32G32B32_SFLOAT, offset: 0 },
+                vk::VertexInputAttributeDescription { location: 1, binding: 0, format: vk::Format::R16G16_SNORM, offset: 12 },
+            ];
+            gpu.pipeline = gpu.build_pipeline(
+                include_bytes!(concat!(env!("OUT_DIR"), "/terrain.vert.spv")),
+                std::mem::size_of::<Vertex>() as u32,
+                &coarse_attrs,
+                vk::CullModeFlags::BACK,
+            );
             // Geometry: shared index buffer + vertex slot arena. Host-visible so mesher
             // threads write straight into it; device-local too when the GPU offers it
             // (UMA / resizable BAR).
             let idx = mesh::tile_indices();
-            gpu.index_count = idx.len() as u32;
             gpu.index_buf = gpu.host_buffer((idx.len() * 2) as u64, vk::BufferUsageFlags::INDEX_BUFFER);
             std::ptr::copy_nonoverlapping(idx.as_ptr() as *const u8, gpu.index_buf.ptr, idx.len() * 2);
             let arena_size = ARENA_SLOTS as u64 * (TILE_VERTS * std::mem::size_of::<Vertex>()) as u64;
             gpu.arena = gpu.host_buffer(arena_size, vk::BufferUsageFlags::VERTEX_BUFFER);
-
             for _ in 0..FIF {
                 let pool = gpu
                     .device
@@ -444,13 +449,19 @@ impl Gpu {
         (self.sc.extent.width, self.sc.extent.height)
     }
 
-    fn create_pipeline(&mut self) {
+    fn build_pipeline(
+        &self,
+        vs_bytes: &[u8],
+        stride: u32,
+        attrs: &[vk::VertexInputAttributeDescription],
+        cull: vk::CullModeFlags,
+    ) -> vk::Pipeline {
         unsafe {
             let load = |bytes: &[u8]| {
                 let code = ash::util::read_spv(&mut std::io::Cursor::new(bytes)).unwrap();
                 self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).unwrap()
             };
-            let vs = load(include_bytes!(concat!(env!("OUT_DIR"), "/terrain.vert.spv")));
+            let vs = load(vs_bytes);
             let fs = load(include_bytes!(concat!(env!("OUT_DIR"), "/terrain.frag.spv")));
             let stages = [
                 vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
@@ -458,21 +469,17 @@ impl Gpu {
             ];
             let bindings = [vk::VertexInputBindingDescription {
                 binding: 0,
-                stride: std::mem::size_of::<Vertex>() as u32,
+                stride,
                 input_rate: vk::VertexInputRate::VERTEX,
             }];
-            let attrs = [
-                vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R32G32B32_SFLOAT, offset: 0 },
-                vk::VertexInputAttributeDescription { location: 1, binding: 0, format: vk::Format::R16G16_SNORM, offset: 12 },
-            ];
             let vi = vk::PipelineVertexInputStateCreateInfo::default()
                 .vertex_binding_descriptions(&bindings)
-                .vertex_attribute_descriptions(&attrs);
+                .vertex_attribute_descriptions(attrs);
             let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
             let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
             let rs = vk::PipelineRasterizationStateCreateInfo::default()
                 .polygon_mode(vk::PolygonMode::FILL)
-                .cull_mode(vk::CullModeFlags::BACK)
+                .cull_mode(cull)
                 .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
                 .line_width(1.0);
             let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
@@ -500,13 +507,14 @@ impl Gpu {
                 .dynamic_state(&dy)
                 .layout(self.layout)
                 .push_next(&mut rendering);
-            self.pipeline = self
+            let pipeline = self
                 .device
                 .create_graphics_pipelines(vk::PipelineCache::null(), &[ci], None)
                 .map_err(|e| e.1)
                 .unwrap()[0];
             self.device.destroy_shader_module(vs, None);
             self.device.destroy_shader_module(fs, None);
+            pipeline
         }
     }
 
@@ -524,7 +532,7 @@ impl Gpu {
             let cmds = std::slice::from_raw_parts_mut(f.indirect.ptr as *mut vk::DrawIndexedIndirectCommand, n);
             for (i, c) in cmds.iter_mut().enumerate() {
                 *c = vk::DrawIndexedIndirectCommand {
-                    index_count: self.index_count,
+                    index_count: mesh::tile_indices_len(),
                     instance_count: 1,
                     first_index: 0,
                     vertex_offset: (slots[i] as usize * TILE_VERTS) as i32,
@@ -623,6 +631,7 @@ impl Gpu {
             );
             d.cmd_set_scissor(cmd, 0, &[area]);
             if draws > 0 {
+                // The whole planet in one indirect draw.
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
                 d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[desc], &[]);
                 d.cmd_bind_vertex_buffers(cmd, 0, &[self.arena.buf], &[0]);
@@ -787,6 +796,7 @@ impl Drop for Gpu {
             self.destroy_buffer(&self.index_buf);
             self.destroy_buffer(&self.arena);
             self.device.destroy_pipeline(self.pipeline, None);
+
             self.device.destroy_pipeline_layout(self.layout, None);
             self.device.destroy_descriptor_pool(self.dpool, None);
             self.device.destroy_descriptor_set_layout(self.dsl, None);

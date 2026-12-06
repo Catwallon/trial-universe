@@ -3,6 +3,7 @@ mod gpu;
 mod lod;
 mod mesh;
 mod planet;
+mod terrain;
 
 use camera::Camera;
 use glam::DVec3;
@@ -101,19 +102,26 @@ impl App {
     }
 
     fn pick(&mut self) {
-        // Ray from the camera through the crosshair against the sphere (corner offsets
-        // are ≤ 0.6 mm, negligible for picking).
-        let (p, d) = (self.cam.pos, self.cam.fwd());
-        let b = p.dot(d);
-        let c = p.length_squared() - RADIUS * RADIUS;
-        let disc = b * b - c;
+        // Sphere-trace the relief along the crosshair ray (step = 0.6 × height above
+        // the relief, safe for slopes up to ~50°), then take the nearest lattice corner.
+        let t = terrain::terrain();
+        let (o, d) = (self.cam.pos, self.cam.fwd());
         self.target = None;
-        if disc >= 0.0 {
-            let t = -b - disc.sqrt();
-            if t > 0.0 {
-                let (face, node) = planet::nearest_node(p + d * t);
+        let mut s = 0.0;
+        for _ in 0..400 {
+            let p = o + d * s;
+            let r = p.length();
+            let alt = r - RADIUS - t.height(p / r, 2.0 * VOXEL);
+            if alt < 1e-4 {
+                let (face, fi, fj) = planet::face_coords(p);
+                let node = planet::face_to_cube(face, fi.round() as i64, fj.round() as i64);
                 self.target = Some(Target { face, node });
+                return;
             }
+            if r > RADIUS + t.h_max && p.dot(d) > 0.0 {
+                return; // leaving the planet
+            }
+            s += alt * 0.6;
         }
     }
 
@@ -234,7 +242,9 @@ impl App {
         let target = match &self.target {
             Some(t) => {
                 let off = lod.edits.read().unwrap().get(t.node, 0);
-                let rel = (planet::node_position(t.node, 0, off) - self.cam.pos).as_vec3();
+                let dir = planet::node_dir(t.node, None);
+                let p = planet::surface_position(t.node, dir, terrain::terrain().height(dir, 2.0 * VOXEL), off);
+                let rel = (p - self.cam.pos).as_vec3();
                 [rel.x, rel.y, rel.z, (VOXEL * 0.12) as f32]
             }
             None => [0.0; 4],
@@ -245,6 +255,7 @@ impl App {
             sun_dir: [sun.x, sun.y, sun.z, 0.0],
             target,
             params: [w as f32, h as f32, self.grid as u32 as f32, VOXEL as f32],
+            cam_pos: [self.cam.pos.x as f32, self.cam.pos.y as f32, self.cam.pos.z as f32, RADIUS as f32],
         };
 
         // Headless-ish capture mode: wait for streaming to settle, then shoot and quit.
@@ -354,6 +365,7 @@ impl ApplicationHandler for App {
                     KeyCode::Digit2 => self.cam.preset(2),
                     KeyCode::Digit3 => self.cam.preset(3),
                     KeyCode::Digit4 => self.cam.preset(4),
+                    KeyCode::Digit5 => self.cam.preset(5),
                     KeyCode::Equal | KeyCode::NumpadAdd => {
                         if let Some(l) = &mut self.lod {
                             l.threshold_px = (l.threshold_px / 1.25).max(1.0)

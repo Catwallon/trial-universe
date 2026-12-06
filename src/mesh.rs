@@ -1,13 +1,17 @@
-//! CPU tile meshing. One tile = 32×32 quads of a cube-sphere face at some LOD level.
-//! At level 0 one quad is exactly one voxel and every mesh vertex IS a (possibly moved)
-//! voxel corner, so drawn voxel borders follow the real deformed lattice.
+//! CPU tile meshing: 32×32-quad tiles of the relief, at every LOD level.
 //!
-//! Vertex = 16 bytes: f32×3 position relative to the tile centre (f64 -> f32 only after
-//! subtracting a nearby origin, so 2.5 mm stays exact 63 km from the planet centre)
-//! + octahedral normal in 2×snorm16. Grid coordinates are NOT stored: the vertex
-//! shader derives them from gl_VertexIndex.
+//! The voxel lattice follows the relief: every surface corner (lattice node) sits on
+//! the relief at its own position, and neighbouring voxels share it, so the surface is
+//! continuous, with no stairs. At level 0 one quad is one voxel and every vertex is a
+//! real corner, user edits included; coarser levels sample every 2^level-th corner
+//! with octaves truncated to the quad size.
+//!
+//! Vertex = 16 bytes: f32×3 position relative to the tile centre (f64 → f32 only after
+//! subtracting a nearby origin) + octahedral normal in 2×snorm16. Lattice coordinates
+//! are not stored: the vertex shader derives them from gl_VertexIndex.
 
-use crate::planet::{self, FACES, N, RADIUS, VOXEL, warp};
+use crate::planet::{self, FACES, N, VOXEL, warp};
+use crate::terrain::{self, LAYERS, Partials, Terrain};
 use glam::{DVec3, Vec3};
 
 pub const TILE_Q: i64 = 32;
@@ -15,7 +19,8 @@ pub const GRID_V: usize = 33;
 pub const GRID_VERTS: usize = GRID_V * GRID_V; // 1089
 pub const SKIRT_VERTS: usize = 4 * GRID_V; // 132
 pub const TILE_VERTS: usize = GRID_VERTS + SKIRT_VERTS; // 1221
-const EXT: usize = GRID_V + 2; // grid with a 1-node ring for normals
+const EXT: usize = GRID_V + 2; // grid with a 1-node ring for normals / neighbours
+const EXT2: usize = EXT * EXT;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -68,6 +73,14 @@ impl TileKey {
             ((x as i64) * s < N && (y as i64) * s < N).then_some(TileKey { face: self.face, level: l, x, y })
         })
     }
+    /// Index (0..4) of this tile inside its parent.
+    pub fn quadrant(&self) -> usize {
+        (self.x & 1) as usize + 2 * (self.y & 1) as usize
+    }
+    /// Shortest wavelength worth evaluating for this tile (2 quads, Nyquist).
+    pub fn min_wavelength(&self) -> f64 {
+        2.0 * self.step() as f64 * VOXEL
+    }
 }
 
 pub fn oct_encode(n: Vec3) -> u32 {
@@ -82,7 +95,7 @@ pub fn oct_encode(n: Vec3) -> u32 {
     q(x) | (q(y) << 16)
 }
 
-/// Shared index buffer: identical topology for every tile (u16, base vertex per draw).
+/// Coarse tiles: identical topology for every tile (u16, base vertex per draw).
 pub fn tile_indices() -> Vec<u16> {
     let mut idx = Vec::with_capacity(32 * 32 * 6 + 4 * 32 * 12);
     let g = |a: usize, b: usize| (b * GRID_V + a) as u16;
@@ -110,20 +123,35 @@ pub fn tile_indices() -> Vec<u16> {
 }
 
 pub fn skirt_depth(level: u8) -> f64 {
-    (1i64 << level) as f64 * VOXEL * 1.5
+    (1i64 << level) as f64 * VOXEL * 2.5
 }
 
-/// Build one tile into `out` (exactly TILE_VERTS long). Returns the f64 tile origin.
-pub fn build_tile(key: TileKey, edits: &planet::Edits, out: &mut [Vertex]) -> DVec3 {
-    debug_assert_eq!(out.len(), TILE_VERTS);
+/// What a worker reports back besides the vertices.
+#[derive(Clone, Copy, Debug)]
+pub struct BuildInfo {
+    pub center: DVec3,
+    /// Height range (m) of the tile, and of each quadrant (for the children's bounds).
+    pub h: (f64, f64),
+    pub quads: [(f64, f64); 4],
+}
+
+/// Lattice nodes of a tile (with its 1-node ring), their directions and relief heights.
+struct Nodes {
+    cube: [[i64; 3]; EXT2],
+    dir: [DVec3; EXT2],
+    h: [f64; EXT2],
+}
+
+fn sample_nodes(t: &Terrain, key: TileKey, out: &mut Nodes) {
     let face = key.face as usize;
     let fc = FACES[face];
     let step = key.step();
     let (x0, x1, y0, y1) = key.extent();
+    let span = key.span();
 
-    // Node index along one axis for ext-grid slot a ∈ [-1, 33]. Inside the tile indices
-    // are clamped to the face (degenerate zero-area quads past the face edge); the ring
-    // is left unclamped and folded onto the neighbouring face by face_to_cube.
+    // Node index along one axis for ext slot a ∈ [-1, 33]: clamped to the face inside
+    // the tile (degenerate zero-area quads past the face edge); the ring is unclamped
+    // and folded onto the neighbouring face by face_to_cube.
     let idx = |o: i64, a: i64| -> i64 {
         let raw = o + a * step;
         if (0..=32).contains(&a) {
@@ -141,63 +169,126 @@ pub fn build_tile(key: TileKey, edits: &planet::Edits, out: &mut [Vertex]) -> DV
     for a in 0..EXT {
         iu[a] = idx(x0, a as i64 - 1);
         iv[a] = idx(y0, a as i64 - 1);
-        // Separable equal-angle warp: 2×35 tan() per tile instead of 3 per vertex.
+        // Separable equal-angle warp: 2×35 tan() per tile instead of 3 per node.
         tu[a] = warp(iu[a].clamp(0, N) as f64);
         tv[a] = warp(iv[a].clamp(0, N) as f64);
     }
-    let nsign = if fc.n_pos { 1.0 } else { -1.0 };
-    let has_edits = !edits.is_empty();
-
-    let mut ext = [DVec3::ZERO; EXT * EXT];
+    let wn = warp(if fc.n_pos { N } else { 0 } as f64);
     for b in 0..EXT {
         let j = iv[b];
-        let jin = (0..=N).contains(&j);
         for a in 0..EXT {
             let i = iu[a];
-            let inr = jin && (0..=N).contains(&i);
-            let off = if has_edits { edits.get(planet::face_to_cube(face, i, j), 0) } else { None };
-            ext[b * EXT + a] = if inr && off.is_none() {
+            let e = b * EXT + a;
+            let c = planet::face_to_cube(face, i, j);
+            out.cube[e] = c;
+            out.dir[e] = if (0..=N).contains(&i) && (0..=N).contains(&j) {
+                // Same warp values as node_dir(): bit-identical across tiles and faces.
                 let mut w = DVec3::ZERO;
                 w[fc.u] = tu[a];
                 w[fc.v] = tv[b];
-                w[fc.n] = nsign;
-                w.normalize() * RADIUS
+                w[fc.n] = wn;
+                w.normalize()
             } else {
-                planet::node_position(planet::face_to_cube(face, i, j), 0, off)
+                planet::node_dir(c, None)
             };
         }
     }
 
-    let center = planet::node_position(planet::face_to_cube(face, (x0 + x1) / 2, (y0 + y1) / 2), 0, None);
+    // Long wavelengths vary so little across the tile that 4 corner evaluations +
+    // bilinear interpolation are exact to < 10 µm. Not done on clamped border tiles.
+    let min_wl = key.min_wavelength();
+    let split = if x1 - x0 == span && y1 - y0 == span {
+        t.split_wavelength(span as f64 * VOXEL)
+    } else {
+        f64::INFINITY
+    };
+    if split.is_finite() {
+        let corner = |a: usize, b: usize| t.partials(out.dir[b * EXT + a], min_wl, split, f64::INFINITY);
+        let (c00, c10, c01, c11) = (corner(1, 1), corner(33, 1), corner(1, 33), corner(33, 33));
+        for b in 0..EXT {
+            let fb = (b as f64 - 1.0) / 32.0;
+            for a in 0..EXT {
+                let fa = (a as f64 - 1.0) / 32.0;
+                let e = b * EXT + a;
+                let mut p: Partials = t.partials(out.dir[e], min_wl, 0.0, split);
+                for l in 0..LAYERS {
+                    let lo = c00[l] + (c10[l] - c00[l]) * fa;
+                    let hi = c01[l] + (c11[l] - c01[l]) * fa;
+                    p[l] += lo + (hi - lo) * fb;
+                }
+                out.h[e] = t.combine(&p);
+            }
+        }
+    } else {
+        for e in 0..EXT2 {
+            out.h[e] = t.height(out.dir[e], min_wl);
+        }
+    }
+}
 
+fn range_into(r: &mut (f64, f64), v: f64) {
+    r.0 = r.0.min(v);
+    r.1 = r.1.max(v);
+}
+
+const EMPTY: (f64, f64) = (f64::MAX, f64::MIN);
+
+/// Build one tile into `out` (exactly TILE_VERTS long). Corner edits are applied on
+/// level-0 tiles only (sub-pixel anywhere else).
+pub fn build_tile(key: TileKey, edits: &planet::Edits, out: &mut [Vertex]) -> BuildInfo {
+    debug_assert_eq!(out.len(), TILE_VERTS);
+    let mut nodes = Box::new(Nodes { cube: [[0; 3]; EXT2], dir: [DVec3::ZERO; EXT2], h: [0.0; EXT2] });
+    sample_nodes(terrain::terrain(), key, &mut nodes);
+    let n = &*nodes;
+    let use_edits = key.level == 0 && !edits.is_empty();
+    let pos = |e: usize| {
+        let ed = if use_edits { edits.get(n.cube[e], 0) } else { None };
+        planet::surface_position(n.cube[e], n.dir[e], n.h[e], ed)
+    };
+    let mid = 17 * EXT + 17;
+    let center = pos(mid);
+
+    let mut h = EMPTY;
+    let mut quads = [EMPTY; 4];
     for b in 0..GRID_V {
         for a in 0..GRID_V {
             let e = (b + 1) * EXT + a + 1;
-            let p = ext[e];
-            let du = ext[e + 1] - ext[e - 1];
-            let dv = ext[e + EXT] - ext[e - EXT];
-            let n = du.cross(dv);
-            let n = if n.length_squared() > 1e-30 { n.normalize() } else { p.normalize() };
-            out[b * GRID_V + a] = Vertex { pos: (p - center).as_vec3().to_array(), normal: oct_encode(n.as_vec3()) };
+            let hv = n.h[e];
+            range_into(&mut h, hv);
+            for (q, r) in quads.iter_mut().enumerate() {
+                let (qa, qb) = (q & 1, q >> 1);
+                if (qa * 16..=qa * 16 + 16).contains(&a) && (qb * 16..=qb * 16 + 16).contains(&b) {
+                    range_into(r, hv);
+                }
+            }
+            let p = pos(e);
+            let nrm = (pos(e + 1) - pos(e - 1)).cross(pos(e + EXT) - pos(e - EXT));
+            let nrm = if nrm.length_squared() > 1e-30 { nrm.normalize() } else { n.dir[e] };
+            out[b * GRID_V + a] =
+                Vertex { pos: (p - center).as_vec3().to_array(), normal: oct_encode(nrm.as_vec3()) };
         }
     }
 
     let depth = skirt_depth(key.level);
-    for e in 0..4 {
+    for s in 0..4 {
         for t in 0..GRID_V {
-            let (a, b) = match e {
+            let (a, b) = match s {
                 0 => (t, 0),
                 1 => (t, 32),
                 2 => (0, t),
                 _ => (32, t),
             };
-            let p = ext[(b + 1) * EXT + a + 1];
-            let ps = p - p.normalize() * depth;
-            out[GRID_VERTS + e * GRID_V + t] =
+            let e = (b + 1) * EXT + a + 1;
+            let ps = pos(e) - n.dir[e] * depth;
+            out[GRID_VERTS + s * GRID_V + t] =
                 Vertex { pos: (ps - center).as_vec3().to_array(), normal: out[b * GRID_V + a].normal };
         }
     }
-    center
+    BuildInfo { center, h: (h.0 - depth, h.1 + VOXEL), quads }
+}
+
+pub const fn tile_indices_len() -> u32 {
+    (32 * 32 * 6 + 4 * 32 * 12) as u32
 }
 
 #[cfg(test)]
@@ -213,13 +304,12 @@ mod tests {
     #[test]
     fn indices_fit() {
         let i = tile_indices();
-        assert_eq!(i.len(), 32 * 32 * 6 + 4 * 32 * 12);
+        assert_eq!(i.len() as u32, tile_indices_len());
         assert!(i.iter().all(|&v| (v as usize) < TILE_VERTS));
     }
 
     #[test]
     fn tiles_are_finite_everywhere() {
-        let edits = planet::Edits::default();
         let mut out = vec![Vertex::default(); TILE_VERTS];
         let last = ((N - 1) / TILE_Q) as u32;
         for face in 0..6u8 {
@@ -229,8 +319,8 @@ mod tests {
                 TileKey { face, level: 0, x: last, y: last },
                 TileKey { face, level: 7, x: 3, y: 1000 },
             ] {
-                let c = build_tile(key, &edits, &mut out);
-                assert!(c.is_finite());
+                let info = build_tile(key, &planet::Edits::default(), &mut out);
+                assert!(info.center.is_finite() && info.h.0 <= info.h.1);
                 for v in &out {
                     assert!(v.pos.iter().all(|x| x.is_finite()), "{key:?}");
                 }
@@ -239,13 +329,56 @@ mod tests {
     }
 
     #[test]
-    fn finest_tile_quads_are_voxels() {
+    fn neighbouring_tiles_agree_on_shared_nodes() {
+        // Shared border nodes must get the same direction and relief from both tiles,
+        // even though each tile interpolates its long wavelengths from its own corners.
+        let t = terrain::terrain();
+        let mk = || Box::new(Nodes { cube: [[0; 3]; EXT2], dir: [DVec3::ZERO; EXT2], h: [0.0; EXT2] });
+        let (mut a, mut b) = (mk(), mk());
+        sample_nodes(t, TileKey { face: 2, level: 0, x: 700_000, y: 500_000 }, &mut a);
+        sample_nodes(t, TileKey { face: 2, level: 0, x: 700_001, y: 500_000 }, &mut b);
+        for j in 1..34 {
+            let (ea, eb) = (j * EXT + 33, j * EXT + 1);
+            assert_eq!(a.cube[ea], b.cube[eb]);
+            assert_eq!(a.dir[ea], b.dir[eb]);
+            assert!((a.h[ea] - b.h[eb]).abs() < 1e-9, "{}", a.h[ea] - b.h[eb]);
+        }
+    }
+
+    /// The relief shears voxels; report how much (edge length in voxels between
+    /// neighbouring surface corners) over 400 random voxel tiles.
+    #[test]
+    fn voxel_stretch_on_relief() {
         let edits = planet::Edits::default();
         let mut out = vec![Vertex::default(); TILE_VERTS];
-        let key = TileKey { face: 2, level: 0, x: 600_000, y: 600_000 };
-        build_tile(key, &edits, &mut out);
-        let a = Vec3::from(out[0].pos);
-        let b = Vec3::from(out[1].pos);
-        assert!(((a - b).length() as f64 - VOXEL).abs() < 2e-5);
+        let (mut max, mut over, mut total) = (0f64, 0usize, 0usize);
+        let tiles_per_edge = (N / TILE_Q) as u64;
+        for t in 0..400u64 {
+            let r = |k: u64| (t + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(k as u32) >> 8;
+            let key = TileKey {
+                face: (t % 6) as u8,
+                level: 0,
+                x: (r(7) % (tiles_per_edge - 1)) as u32,
+                y: (r(29) % (tiles_per_edge - 1)) as u32,
+            };
+            build_tile(key, &edits, &mut out);
+            for b in 0..GRID_V {
+                for a in 0..GRID_V {
+                    let p = Vec3::from(out[b * GRID_V + a].pos);
+                    for (da, db) in [(1, 0), (0, 1)] {
+                        if a + da < GRID_V && b + db < GRID_V {
+                            let q = Vec3::from(out[(b + db) * GRID_V + a + da].pos);
+                            let l = (p - q).length() as f64 / VOXEL;
+                            max = max.max(l);
+                            over += (l > 1.5) as usize;
+                            total += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let frac = over as f64 / total as f64;
+        println!("voxel edges: max ×{max:.3}, {:.4}% over ×1.5 ({over}/{total})", frac * 100.0);
+        assert!(frac < 0.01);
     }
 }

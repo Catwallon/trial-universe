@@ -1,7 +1,8 @@
 //! Planet-aware free camera in f64. "Up" is always the local vertical: the heading frame
 //! is parallel-transported along the sphere each frame, pitch is kept separately.
 
-use crate::planet::RADIUS;
+use crate::planet::{RADIUS, VOXEL};
+use crate::terrain::terrain;
 use glam::{DMat3, DQuat, DVec3, Mat4, Vec4};
 
 pub struct Camera {
@@ -10,6 +11,8 @@ pub struct Camera {
     pitch: f64,
     pub fov_y: f64,
     pub speed_mult: f64,
+    /// Relief height under the camera (m), refreshed every update.
+    pub ground: f64,
 }
 
 pub const MIN_ALTITUDE: f64 = 0.004; // 4 mm: still above a fully raised corner
@@ -17,7 +20,7 @@ pub const NEAR: f32 = 0.0005;
 
 impl Camera {
     pub fn new() -> Self {
-        let mut c = Camera { pos: DVec3::Z * RADIUS * 3.0, heading: DQuat::IDENTITY, pitch: 0.0, fov_y: 65f64.to_radians(), speed_mult: 1.0 };
+        let mut c = Camera { pos: DVec3::Z * RADIUS * 3.0, heading: DQuat::IDENTITY, pitch: 0.0, fov_y: 65f64.to_radians(), speed_mult: 1.0, ground: 0.0 };
         c.preset(1);
         c
     }
@@ -27,11 +30,15 @@ impl Camera {
             1 => (DVec3::new(0.35, 0.25, 1.0), RADIUS * 1.6, -89f64, 0.0),
             2 => (DVec3::new(0.35, 0.25, 1.0), 1.7, -12.0, 0.0),
             3 => (DVec3::new(0.35, 0.25, 1.0), 0.035, -55.0, 0.0),
+            4 => (highest_peak(), 2500.0, -28.0, 0.0),
             // Cube corner: three faces meet, shows the lattice seams.
             _ => (DVec3::ONE, 0.08, -70.0, 0.4),
         };
-        self.pos = dir.normalize() * (RADIUS + alt);
-        let up = self.pos.normalize();
+        let dir = dir.normalize();
+        let ground = terrain().height(dir, 2.0 * VOXEL);
+        self.pos = dir * (RADIUS + ground + alt);
+        self.ground = ground;
+        let up = dir;
         let east = DVec3::Y.cross(up).try_normalize().unwrap_or(DVec3::X);
         let north = up.cross(east);
         // Heading frame: X = east, Y = up, -Z = north.
@@ -39,8 +46,9 @@ impl Camera {
         self.pitch = pitch.to_radians();
     }
 
+    /// Height above the relief.
     pub fn altitude(&self) -> f64 {
-        self.pos.length() - RADIUS
+        self.pos.length() - RADIUS - self.ground
     }
 
     fn rot(&self) -> DQuat {
@@ -68,9 +76,12 @@ impl Camera {
         let radial = self.pos.normalize();
         let delta = (self.right() * m.x + radial * m.y + self.fwd() * m.z) * speed * dt;
         self.pos += delta;
+        let dir = self.pos.normalize();
+        self.ground = terrain().height(dir, 2.0 * VOXEL);
         let r = self.pos.length();
-        if r < RADIUS + MIN_ALTITUDE {
-            self.pos *= (RADIUS + MIN_ALTITUDE) / r;
+        let floor = RADIUS + self.ground + MIN_ALTITUDE;
+        if r < floor {
+            self.pos = dir * floor;
         }
         // Parallel transport: keep the heading frame's up on the local vertical.
         let up = self.pos.normalize();
@@ -97,4 +108,15 @@ impl Camera {
         );
         proj * view
     }
+}
+
+/// Highest point among ~20k directions (relief ≥ 500 m wavelengths), for preset 4.
+fn highest_peak() -> DVec3 {
+    let t = terrain();
+    let n = 20_000;
+    (0..n)
+        .map(|i| crate::terrain::fib(i, n))
+        .map(|d| (t.height(d, 500.0), d))
+        .fold((f64::MIN, DVec3::Z), |a, b| if b.0 > a.0 { b } else { a })
+        .1
 }

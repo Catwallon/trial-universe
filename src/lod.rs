@@ -1,20 +1,26 @@
-//! Quadtree LOD over the 6 cube faces, tile cache, GPU slot arena and the worker pool.
+//! Quadtree LOD over the 6 cube faces, tile cache, GPU slot arenas and the worker pool.
 //!
-//! - Split criterion: projected quad size in pixels (screen-space error).
-//! - Culling: frustum + horizon (conservative), on bounding spheres in f64.
+//! - Split criterion: projected quad size in pixels; regions with moved corners refine
+//!   down to real voxels.
+//! - Bounds: each tile knows the height range of its relief (measured when it was
+//!   built); children inherit their parent's quadrant range plus the amplitude of the
+//!   octaves the parent could not see. Culling: frustum + horizon, in f64.
 //! - A node is refined only once *all* its visible children are resident, so there are
 //!   never holes nor overlaps while tiles stream in.
-//! - Workers mesh directly into a persistently mapped GPU arena of fixed-size slots
-//!   (no intermediate copy); slots are recycled only once no in-flight frame uses them.
+//! - Workers mesh directly into a persistently mapped GPU arena of fixed-size slots;
+//!   slots are recycled only once no in-flight frame uses them.
 
-use crate::mesh::{self, ROOT_LEVEL, TILE_VERTS, TileKey, Vertex};
+use crate::mesh::{self, BuildInfo, ROOT_LEVEL, TILE_VERTS, TileKey, Vertex};
 use crate::planet::{self, Edits, FACES, N, RADIUS, VOXEL};
+use crate::terrain::terrain;
 use crossbeam_channel::{Receiver, Sender};
 use glam::DVec3;
 use rustc_hash::FxHashMap;
 use std::sync::{Arc, RwLock};
 
 pub const FRAMES_IN_FLIGHT: u64 = 2;
+/// Regions with moved corners refine until one voxel is bigger than this on screen.
+pub const EDIT_VOXEL_PX: f64 = 2.0;
 
 /// Per-draw data read by the vertex shader (std430, 48 bytes).
 #[repr(C)]
@@ -30,9 +36,9 @@ pub struct TileGpu {
 }
 
 #[derive(Clone, Copy)]
-struct SendPtr(*mut Vertex);
-unsafe impl Send for SendPtr {}
-unsafe impl Sync for SendPtr {}
+struct SendPtr<T>(*mut T);
+unsafe impl<T> Send for SendPtr<T> {}
+unsafe impl<T> Sync for SendPtr<T> {}
 
 struct Job {
     key: TileKey,
@@ -43,14 +49,22 @@ struct Done {
     key: TileKey,
     slot: u32,
     generation: u32,
+    info: BuildInfo,
+}
+
+#[derive(Clone, Copy)]
+struct Ready {
+    slot: u32,
     center: DVec3,
 }
 
 struct Entry {
-    ready: Option<(u32, DVec3)>,
+    ready: Option<Ready>,
     pending: Option<(u32, u32)>,
     dirty: bool,
     last_used: u64,
+    h: (f64, f64),
+    quads: Option<[(f64, f64); 4]>,
     bounds: (DVec3, f64),
 }
 
@@ -71,22 +85,49 @@ pub struct Stats {
     pub in_flight: usize,
     pub queued: usize,
     pub requested: usize,
-    pub free_slots: usize,
     pub finest_level: u8,
 }
 
 struct Ctx {
     pos: DVec3,
     planes: [DVec3; 5],
-    horizon: Option<f64>, // cos-free form: angle to horizon
+    horizon: Option<f64>,
+    occluder: f64,
     cam_dir: DVec3,
     proj_scale: f64,
 }
 
-pub struct Lod {
-    tiles: FxHashMap<TileKey, Entry>,
+/// A pool of fixed-size slots with deferred (frame-fenced) recycling.
+struct Pool {
     free: Vec<u32>,
     deferred: Vec<(u64, u32)>,
+    count: u32,
+}
+
+impl Pool {
+    fn new(count: u32) -> Self {
+        Pool { free: (0..count).rev().collect(), deferred: Vec::new(), count }
+    }
+    fn recycle(&mut self, frame: u64) {
+        let free = &mut self.free;
+        self.deferred.retain(|&(lu, slot)| {
+            if lu + FRAMES_IN_FLIGHT <= frame {
+                free.push(slot);
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
+pub struct Lod {
+    tiles: FxHashMap<TileKey, Entry>,
+    pool: Pool,
+    /// Every quadtree node (all levels, all faces) containing a moved corner: those
+    /// regions refine to real voxels; elsewhere voxel borders are interpolated exactly
+    /// inside coarser quads anyway.
+    edited: rustc_hash::FxHashSet<TileKey>,
     job_tx: Option<Sender<Job>>,
     workers: Vec<std::thread::JoinHandle<()>>,
     done_rx: Receiver<Done>,
@@ -98,11 +139,6 @@ pub struct Lod {
     pub threshold_px: f64,
     pub frame: u64,
     pub stats: Stats,
-    slot_count: u32,
-    /// Every quadtree node (all levels, all faces) that contains a moved corner. Those
-    /// regions refine down to real voxels; the untouched sphere can stay coarser since
-    /// voxel borders are interpolated exactly inside a quad anyway.
-    edited: rustc_hash::FxHashSet<TileKey>,
 }
 
 impl Lod {
@@ -115,71 +151,92 @@ impl Lod {
         let (done_tx, done_rx) = crossbeam_channel::unbounded::<Done>();
         let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).max(1);
         let ptr = SendPtr(arena);
+        let _ = terrain(); // build the octave tables before the workers race for them
         let mut handles = Vec::new();
         for w in 0..workers {
             let rx = job_rx.clone();
             let tx = done_tx.clone();
             let edits = edits.clone();
-            handles.push(std::thread::Builder::new()
-                .name(format!("mesher-{w}"))
-                .spawn(move || {
-                    let ptr = ptr;
-                    while let Ok(job) = rx.recv() {
-                        // SAFETY: the slot is owned exclusively by this job until Done.
-                        let out = unsafe {
-                            std::slice::from_raw_parts_mut(ptr.0.add(job.slot as usize * TILE_VERTS), TILE_VERTS)
-                        };
-                        let center = {
-                            let e = edits.read().unwrap();
-                            mesh::build_tile(job.key, &e, out)
-                        };
-                        if tx.send(Done { key: job.key, slot: job.slot, generation: job.generation, center }).is_err() {
-                            break;
+            handles.push(
+                std::thread::Builder::new()
+                    .name(format!("mesher-{w}"))
+                    .spawn(move || {
+                        let ptr = ptr;
+                        while let Ok(job) = rx.recv() {
+                            // SAFETY: the slot is owned exclusively by this job until Done.
+                            let out = unsafe {
+                                std::slice::from_raw_parts_mut(ptr.0.add(job.slot as usize * TILE_VERTS), TILE_VERTS)
+                            };
+                            let info = {
+                                let e = edits.read().unwrap();
+                                mesh::build_tile(job.key, &e, out)
+                            };
+                            let done = Done { key: job.key, slot: job.slot, generation: job.generation, info };
+                            if tx.send(done).is_err() {
+                                break;
+                            }
                         }
-                    }
-                })
-                .unwrap());
+                    })
+                    .unwrap(),
+            );
         }
         Lod {
             tiles: FxHashMap::default(),
-            free: (0..slot_count).rev().collect(),
-            deferred: Vec::new(),
+            pool: Pool::new(slot_count),
+            edited: Default::default(),
             job_tx: Some(job_tx),
             workers: handles,
             done_rx,
             in_flight: 0,
-            max_in_flight: workers * 6,
+            max_in_flight: workers * 4,
             generation: 0,
             requests: Vec::new(),
             edits,
             threshold_px: 12.0,
             frame: 0,
             stats: Stats::default(),
-            slot_count,
-            edited: Default::default(),
         }
     }
 
-    fn bounds_of(key: TileKey) -> (DVec3, f64) {
+    /// Bounding sphere of a tile whose relief lies in `h` (metres).
+    fn bounds_of(key: TileKey, h: (f64, f64)) -> (DVec3, f64) {
         let (x0, x1, y0, y1) = key.extent();
         let f = key.face as usize;
-        let p = |i, j| planet::node_position(planet::face_to_cube(f, i, j), 0, None);
-        let c = p((x0 + x1) / 2, (y0 + y1) / 2);
+        let d = |i, j| planet::node_dir(planet::face_to_cube(f, i, j), None);
+        let (xm, ym) = ((x0 + x1) / 2, (y0 + y1) / 2);
+        let c = d(xm, ym) * (RADIUS + (h.0 + h.1) * 0.5);
         let mut r: f64 = 0.0;
-        for (i, j) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1), ((x0 + x1) / 2, y0), ((x0 + x1) / 2, y1), (x0, (y0 + y1) / 2), (x1, (y0 + y1) / 2)] {
-            r = r.max((p(i, j) - c).length());
+        for (i, j) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1), (xm, y0), (xm, y1), (x0, ym), (x1, ym), (xm, ym)] {
+            let dir = d(i, j);
+            r = r.max((dir * (RADIUS + h.0) - c).length()).max((dir * (RADIUS + h.1) - c).length());
         }
-        (c, r * 1.02 + mesh::skirt_depth(key.level) + VOXEL)
+        (c, r * 1.01 + VOXEL)
     }
 
     fn entry(&mut self, key: TileKey) -> &mut Entry {
-        self.tiles.entry(key).or_insert_with(|| Entry {
-            ready: None,
-            pending: None,
-            dirty: false,
-            last_used: 0,
-            bounds: Self::bounds_of(key),
-        })
+        if !self.tiles.contains_key(&key) {
+            // Inherit the parent's height range for this quadrant, widened by the
+            // relief of octaves too short for the parent to have sampled.
+            let t = terrain();
+            let h = if key.level >= ROOT_LEVEL {
+                (t.h_min, t.h_max)
+            } else {
+                let parent = TileKey { face: key.face, level: key.level + 1, x: key.x / 2, y: key.y / 2 };
+                match self.tiles.get(&parent) {
+                    Some(p) => {
+                        let r = p.quads.map_or(p.h, |q| q[key.quadrant()]);
+                        let m = t.amplitude_below(16.0 * parent.step() as f64 * VOXEL);
+                        (r.0 - m, r.1 + m)
+                    }
+                    None => (t.h_min, t.h_max),
+                }
+            };
+            self.tiles.insert(
+                key,
+                Entry { ready: None, pending: None, dirty: false, last_used: 0, h, quads: None, bounds: Self::bounds_of(key, h) },
+            );
+        }
+        self.tiles.get_mut(&key).unwrap()
     }
 
     fn visible(ctx: &Ctx, (c, r): (DVec3, f64)) -> bool {
@@ -188,10 +245,11 @@ impl Lod {
             return false;
         }
         if let Some(theta_h) = ctx.horizon {
-            // The surface never rises above R + 0.25 voxel (skirts only go down), so the
-            // bounding sphere is used for angular extent only, not for height.
+            // Occluder: sphere at the lowest possible relief. The tile can peek over
+            // the horizon up to the top of its bounding sphere.
             let cl = c.length();
-            let theta_extra = ((RADIUS - VOXEL) / (RADIUS + VOXEL)).acos();
+            let top = cl + r;
+            let theta_extra = if top > ctx.occluder { (ctx.occluder / top).acos() } else { 0.0 };
             let alpha = (r / cl).min(1.0).asin();
             let theta_c = (c.dot(ctx.cam_dir) / cl).clamp(-1.0, 1.0).acos();
             if theta_c - alpha > theta_h + theta_extra {
@@ -206,42 +264,33 @@ impl Lod {
         key.step() as f64 * VOXEL * ctx.proj_scale / d
     }
 
-    fn release_slot(&mut self, last_used: u64, slot: u32) {
-        self.deferred.push((last_used, slot));
-    }
-
-    /// Mark every cached tile that samples (or uses for normals) the given node as dirty.
+    /// Register a moved corner: refine its region, and mark every voxel tile that
+    /// samples it (or uses it for normals) dirty. Coarse tiles do not show corner edits
+    /// (they are sub-pixel there).
     pub fn invalidate_node(&mut self, c: [i64; 3]) {
-        // Register the node in the hot set for every face it lies on (edge nodes: 2).
         for (fi, f) in FACES.iter().enumerate() {
             if c[f.n] != if f.n_pos { N } else { 0 } {
                 continue;
             }
-            for di in [-1i64, 0, 1] {
-                for dj in [-1i64, 0, 1] {
-                    let (i, j) = (c[f.u] + di, c[f.v] + dj);
-                    if !(0..N).contains(&i) || !(0..N).contains(&j) {
-                        continue;
-                    }
-                    for level in 0..=ROOT_LEVEL {
-                        let span = mesh::TILE_Q << level;
-                        self.edited.insert(TileKey { face: fi as u8, level, x: (i / span) as u32, y: (j / span) as u32 });
-                    }
+            for (di, dj) in [(-1i64, -1i64), (-1, 0), (0, -1), (0, 0)] {
+                let (i, j) = (c[f.u] + di, c[f.v] + dj);
+                if !(0..N).contains(&i) || !(0..N).contains(&j) {
+                    continue;
+                }
+                for level in 0..=ROOT_LEVEL {
+                    let span = mesh::TILE_Q << level;
+                    self.edited.insert(TileKey { face: fi as u8, level, x: (i / span) as u32, y: (j / span) as u32 });
                 }
             }
         }
         for (key, e) in self.tiles.iter_mut() {
-            if e.ready.is_none() && e.pending.is_none() {
+            if key.level != 0 || (e.ready.is_none() && e.pending.is_none()) {
                 continue;
             }
             let f = FACES[key.face as usize];
-            let step = key.step();
             let fixed = if f.n_pos { N } else { 0 };
             let (x0, _, y0, _) = key.extent();
-            let inside = (c[f.n] - fixed).abs() <= step
-                && (x0 - step..=x0 + 33 * step).contains(&c[f.u])
-                && (y0 - step..=y0 + 33 * step).contains(&c[f.v]);
-            if inside {
+            if (c[f.n] - fixed).abs() <= 1 && (x0 - 1..=x0 + 33).contains(&c[f.u]) && (y0 - 1..=y0 + 33).contains(&c[f.v]) {
                 e.dirty = true;
             }
         }
@@ -249,8 +298,10 @@ impl Lod {
 
     pub fn invalidate_all(&mut self) {
         self.edited.clear();
-        for e in self.tiles.values_mut() {
-            e.dirty = true;
+        for (k, e) in self.tiles.iter_mut() {
+            if k.level == 0 {
+                e.dirty = true;
+            }
         }
     }
 
@@ -261,37 +312,27 @@ impl Lod {
             match self.tiles.get_mut(&d.key) {
                 Some(e) if e.pending == Some((d.slot, d.generation)) => {
                     e.pending = None;
-                    if let Some((old, _)) = e.ready.replace((d.slot, d.center)) {
+                    if let Some(old) = e.ready.replace(Ready { slot: d.slot, center: d.info.center }) {
                         let lu = e.last_used.max(frame.saturating_sub(1));
-                        self.deferred.push((lu, old));
+                        self.pool.deferred.push((lu, old.slot));
                     }
+                    e.h = d.info.h;
+                    e.quads = Some(d.info.quads);
+                    e.bounds = Self::bounds_of(d.key, e.h);
                 }
-                _ => self.free.push(d.slot), // never drawn: reusable immediately
+                _ => self.pool.free.push(d.slot), // never drawn: reusable now
             }
         }
-    }
-
-    fn recycle(&mut self) {
-        let f = self.frame;
-        let free = &mut self.free;
-        self.deferred.retain(|&(lu, slot)| {
-            if lu + FRAMES_IN_FLIGHT <= f {
-                free.push(slot);
-                false
-            } else {
-                true
-            }
-        });
     }
 
     fn evict(&mut self) {
-        let low = self.slot_count as usize / 4;
         let f = self.frame;
-        // Bounds-only entries that went cold.
         if f % 64 == 0 {
+            // Bounds-only entries that went cold.
             self.tiles.retain(|_, e| e.ready.is_some() || e.pending.is_some() || e.last_used + 240 > f);
         }
-        if self.free.len() >= low {
+        let count = self.pool.count as usize;
+        if self.pool.free.len() >= count / 4 {
             return;
         }
         let mut cand: Vec<(u64, TileKey)> = self
@@ -301,17 +342,12 @@ impl Lod {
             .map(|(k, e)| (e.last_used, *k))
             .collect();
         cand.sort_unstable_by_key(|c| c.0);
-        let want = self.slot_count as usize / 2 - self.free.len();
+        let want = (count / 2).saturating_sub(self.pool.free.len());
         for (_, k) in cand.into_iter().take(want) {
             if let Some(e) = self.tiles.remove(&k) {
-                let (slot, _) = e.ready.unwrap();
-                self.release_slot(e.last_used, slot);
+                self.pool.deferred.push((e.last_used, e.ready.unwrap().slot));
             }
         }
-    }
-
-    fn request(&mut self, key: TileKey, prio: f64) {
-        self.requests.push((prio, key));
     }
 
     fn touch(&mut self, key: TileKey, prio: f64) -> bool {
@@ -319,25 +355,26 @@ impl Lod {
         let e = self.entry(key);
         e.last_used = frame;
         let ready = e.ready.is_some();
-        let need = (e.ready.is_none() || e.dirty) && e.pending.is_none();
-        if need {
+        if (!ready || e.dirty) && e.pending.is_none() {
             // Dirty tiles that are on screen get top priority.
-            let p = if ready { 1e12 } else { prio };
-            self.request(key, p);
+            self.requests.push((if ready { 1e12 } else { prio }, key));
         }
         ready
     }
 
-    fn visit(&mut self, ctx: &Ctx, key: TileKey, out: &mut Vec<(TileKey, u32, DVec3)>) {
+    fn wants_split(&self, key: TileKey, err: f64) -> bool {
+        key.level > 0
+            && (err > self.threshold_px || (err / key.step() as f64 > EDIT_VOXEL_PX && self.edited.contains(&key)))
+    }
+
+    fn visit(&mut self, ctx: &Ctx, key: TileKey, out: &mut Vec<(TileKey, Ready)>) {
         let b = self.entry(key).bounds;
         if !Self::visible(ctx, b) {
             return;
         }
         let err = Self::error_px(ctx, key, b);
         let ready = self.touch(key, err);
-        // Edited regions: refine until one voxel covers more than ~2 px.
-        let split = err > self.threshold_px || (err > 2.0 * key.step() as f64 && self.edited.contains(&key));
-        if key.level > 0 && split {
+        if self.wants_split(key, err) {
             let mut kids = [key; 4];
             let mut nk = 0;
             let mut all = true;
@@ -359,8 +396,7 @@ impl Lod {
             }
         }
         if ready {
-            let (slot, center) = self.tiles[&key].ready.unwrap();
-            out.push((key, slot, center));
+            out.push((key, self.tiles[&key].ready.unwrap()));
         }
     }
 
@@ -377,7 +413,7 @@ impl Lod {
             if e.pending.is_some() {
                 continue;
             }
-            let Some(slot) = self.free.pop() else {
+            let Some(slot) = self.pool.free.pop() else {
                 queued += 1;
                 continue;
             };
@@ -388,16 +424,16 @@ impl Lod {
             self.job_tx.as_ref().unwrap().send(Job { key, slot, generation: self.generation }).unwrap();
         }
         self.stats.requested = reqs.len();
+        self.stats.queued = queued;
         self.requests = reqs;
         self.requests.clear();
-        self.stats.queued = queued;
     }
 
     /// Select, request and emit the tiles to draw this frame.
     pub fn update(&mut self, v: &View, out_gpu: &mut Vec<TileGpu>, out_slots: &mut Vec<u32>) {
         self.frame += 1;
         self.collect_done();
-        self.recycle();
+        self.pool.recycle(self.frame);
         self.evict();
 
         let half_y = v.tan_half_fov_y.atan();
@@ -405,7 +441,7 @@ impl Lod {
         let (cx, sx) = (half_x.cos(), half_x.sin());
         let (cy, sy) = (half_y.cos(), half_y.sin());
         let cam_dist = v.pos.length();
-        let r_min = RADIUS - VOXEL;
+        let occluder = RADIUS + terrain().h_min;
         let ctx = Ctx {
             pos: v.pos,
             planes: [
@@ -415,7 +451,8 @@ impl Lod {
                 -v.up * cy + v.fwd * sy,
                 v.fwd,
             ],
-            horizon: (cam_dist > r_min).then(|| (r_min / cam_dist).acos()),
+            horizon: (cam_dist > occluder).then(|| (occluder / cam_dist).acos()),
+            occluder,
             cam_dir: v.pos / cam_dist,
             proj_scale: v.viewport_h * 0.5 / v.tan_half_fov_y,
         };
@@ -429,25 +466,23 @@ impl Lod {
         out_gpu.clear();
         out_slots.clear();
         let mut finest = ROOT_LEVEL;
-        for (key, slot, center) in draws {
+        for (key, r) in draws {
             finest = finest.min(key.level);
             let (x0, _, y0, _) = key.extent();
-            let off = center - v.pos;
             out_gpu.push(TileGpu {
-                offset: off.as_vec3().to_array(),
+                offset: (r.center - v.pos).as_vec3().to_array(),
                 step: key.step() as f32,
                 origin: [x0 as i32, y0 as i32],
                 face: key.face as i32,
-                base_vertex: (slot as usize * TILE_VERTS) as i32,
+                base_vertex: (r.slot as usize * TILE_VERTS) as i32,
                 limit: [(N - x0) as f32, (N - y0) as f32],
                 _pad: [0.0; 2],
             });
-            out_slots.push(slot);
+            out_slots.push(r.slot);
         }
         self.stats.drawn = out_gpu.len();
         self.stats.cached = self.tiles.values().filter(|e| e.ready.is_some()).count();
         self.stats.in_flight = self.in_flight;
-        self.stats.free_slots = self.free.len();
         self.stats.finest_level = finest;
         if std::env::var_os("LOD_DEBUG").is_some() && self.frame % 30 == 0 {
             let mut h = [0usize; 32];
@@ -465,7 +500,7 @@ impl Lod {
 
 impl Drop for Lod {
     fn drop(&mut self) {
-        // Workers write into GPU-mapped memory: join them before the arena goes away.
+        // Workers write into GPU-mapped memory: join them before the arenas go away.
         self.job_tx = None;
         while self.done_rx.try_recv().is_ok() {}
         for h in self.workers.drain(..) {
