@@ -70,6 +70,7 @@ struct App {
     want_shot: bool,
     draws: Vec<TileGpu>,
     slots: Vec<u32>,
+    water: Vec<u32>,
     lod_us: f64,
     bench_start: Instant,
 }
@@ -222,7 +223,7 @@ impl App {
             viewport_h: h as f64,
         };
         let t0 = Instant::now();
-        lod.update(&view, &mut self.draws, &mut self.slots);
+        lod.update(&view, &mut self.draws, &mut self.slots, &mut self.water);
         self.lod_us += t0.elapsed().as_secs_f64() * 1e6;
         if self.args.bench > 0 && self.frame == self.args.bench {
             let secs = (now - self.bench_start).as_secs_f64();
@@ -237,7 +238,7 @@ impl App {
             );
             el.exit();
         }
-        let n = gpu.upload(&self.draws, &self.slots);
+        let n = gpu.upload(&self.draws, &self.slots, &self.water);
 
         let target = match &self.target {
             Some(t) => {
@@ -254,7 +255,7 @@ impl App {
             view_proj: self.cam.view_proj(w as f32 / h as f32).to_cols_array_2d(),
             sun_dir: [sun.x, sun.y, sun.z, 0.0],
             target,
-            params: [w as f32, h as f32, self.grid as u32 as f32, VOXEL as f32],
+            params: [w as f32, h as f32, self.grid as u32 as f32, lod.sea_level as f32],
             cam_pos: [self.cam.pos.x as f32, self.cam.pos.y as f32, self.cam.pos.z as f32, RADIUS as f32],
         };
 
@@ -291,7 +292,7 @@ impl App {
             let s = lod.stats;
             let edits = lod.edits.read().unwrap().len();
             window.set_title(&format!(
-                "Planète voxel 1/100 · {:.0} fps · alt {} · vitesse ×{:.2} · tuiles {} affichées / {} en cache / {} en calcul · niveau min {} · coins déplacés {} · LOD {:.0}px · {}",
+                "Planète voxel 1/100 · {:.0} fps · alt {} · vitesse ×{:.2} · tuiles {} affichées / {} en cache / {} en calcul · niveau min {} · coins déplacés {} · mer {:+.0} m · LOD {:.0}px · {}",
                 self.frames_since_title as f64 / self.title_t,
                 fmt_len(self.cam.altitude()),
                 self.cam.speed_mult,
@@ -300,6 +301,7 @@ impl App {
                 s.in_flight,
                 s.finest_level,
                 edits,
+                lod.sea_level,
                 lod.threshold_px,
                 gpu.gpu_name,
             ));
@@ -366,6 +368,13 @@ impl ApplicationHandler for App {
                     KeyCode::Digit3 => self.cam.preset(3),
                     KeyCode::Digit4 => self.cam.preset(4),
                     KeyCode::Digit5 => self.cam.preset(5),
+                    KeyCode::Digit6 => self.cam.preset(6),
+                    KeyCode::BracketRight | KeyCode::BracketLeft => {
+                        if let Some(l) = &mut self.lod {
+                            let step = if self.keys.contains(&KeyCode::ShiftLeft) { 100.0 } else { 10.0 };
+                            l.sea_level += if code == KeyCode::BracketRight { step } else { -step };
+                        }
+                    }
                     KeyCode::Equal | KeyCode::NumpadAdd => {
                         if let Some(l) = &mut self.lod {
                             l.threshold_px = (l.threshold_px / 1.25).max(1.0)
@@ -429,6 +438,7 @@ fn main() {
         want_shot: false,
         draws: Vec::with_capacity(gpu::MAX_DRAWS),
         slots: Vec::with_capacity(gpu::MAX_DRAWS),
+        water: Vec::with_capacity(gpu::MAX_DRAWS),
         lod_us: 0.0,
         bench_start: Instant::now(),
     };

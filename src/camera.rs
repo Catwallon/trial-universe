@@ -31,6 +31,7 @@ impl Camera {
             2 => (DVec3::new(0.35, 0.25, 1.0), 1.7, -12.0, 0.0),
             3 => (DVec3::new(0.35, 0.25, 1.0), 0.035, -55.0, 0.0),
             4 => (highest_peak(), 2500.0, -28.0, 0.0),
+            6 => (shoreline(), 40.0, -18.0, 0.0),
             // Cube corner: three faces meet, shows the lattice seams.
             _ => (DVec3::ONE, 0.08, -70.0, 0.4),
         };
@@ -118,5 +119,16 @@ fn highest_peak() -> DVec3 {
         .map(|i| crate::terrain::fib(i, n))
         .map(|d| (t.height(d, 500.0), d))
         .fold((f64::MIN, DVec3::Z), |a, b| if b.0 > a.0 { b } else { a })
+        .1
+}
+
+/// A point on a shore (relief closest to +3 m above sea level), for preset 6.
+fn shoreline() -> DVec3 {
+    let t = terrain();
+    let n = 20_000;
+    (0..n)
+        .map(|i| crate::terrain::fib(i, n))
+        .map(|d| ((t.height(d, 50.0) - 3.0).abs(), d))
+        .fold((f64::MAX, DVec3::Z), |a, b| if b.0 < a.0 { b } else { a })
         .1
 }

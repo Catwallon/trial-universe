@@ -2,7 +2,7 @@ use std::process::Command;
 
 fn main() {
     let out = std::env::var("OUT_DIR").unwrap();
-    for name in ["terrain.vert", "terrain.frag"] {
+    for name in ["terrain.vert", "terrain.frag", "water.frag"] {
         let src = format!("shaders/{name}");
         println!("cargo:rerun-if-changed={src}");
         let status = Command::new("glslc")

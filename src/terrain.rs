@@ -53,6 +53,9 @@ const DEFS: [LayerDef; LAYERS] = [
 /// mostly decides whether the planet is a piece of ocean floor or of a continent.
 /// We cut it out of a continent: its mean continental level is shifted to this value.
 const CONTINENT_LEVEL: f64 = 600.0;
+/// Share of the surface below sea level: the vertical datum is placed so that altitude
+/// 0 (sea level) sits at this percentile of the relief.
+const OCEAN_FRACTION: f64 = 0.30;
 const SEED: u64 = 0x5EED_1A2B_3C4D_5E6F;
 
 struct Octave {
@@ -68,6 +71,7 @@ struct Octave {
 pub struct Terrain {
     octaves: Vec<Octave>, // sorted by decreasing wavelength
     bias: f64,
+    datum: f64,
     pub h_min: f64,
     pub h_max: f64,
 }
@@ -168,15 +172,19 @@ impl Terrain {
         let sum = |l: usize| octaves.iter().filter(|o| o.layer == l).map(|o| o.amp).sum::<f64>();
         let rest: f64 = (HILLS..LAYERS).map(sum).sum();
         let mountains = sum(MOUNTAINS);
-        let mut t = Terrain { octaves, bias: 0.0, h_min: 0.0, h_max: 0.0 };
+        let mut t = Terrain { octaves, bias: 0.0, datum: 0.0, h_min: 0.0, h_max: 0.0 };
         let n = 512;
         let mean = (0..n).map(|i| t.partials(fib(i, n), 1e9, 0.0, f64::INFINITY)[CONTINENTS]).sum::<f64>() / n as f64;
         t.bias = CONTINENT_LEVEL - mean;
         let cont = |i: usize| t.partials(fib(i, n), 1e9, 0.0, f64::INFINITY)[CONTINENTS] + t.bias;
         let (lo, hi) = (0..n).map(cont).fold((f64::MAX, f64::MIN), |a, c| (a.0.min(c), a.1.max(c)));
         // Bounds: continental extremes over the planet (+ margin for unsampled spots).
-        t.h_max = hi + 200.0 + mountains + rest;
-        t.h_min = lo - 200.0 - rest;
+        let m = 4096;
+        let mut hs: Vec<f64> = (0..m).map(|i| t.height(fib(i, m), 50.0)).collect();
+        hs.sort_by(f64::total_cmp);
+        t.datum = hs[(OCEAN_FRACTION * m as f64) as usize];
+        t.h_max = hi + 200.0 + mountains + rest - t.datum;
+        t.h_min = lo - 200.0 - rest - t.datum;
         t
     }
 
@@ -211,7 +219,7 @@ impl Terrain {
     pub fn combine(&self, p: &Partials) -> f64 {
         let cont = p[CONTINENTS] + self.bias;
         let land = smoothstep(-200.0, 800.0, cont);
-        cont + p[MOUNTAINS] * (0.35 + 0.65 * land) + p[HILLS] * (0.5 + 0.5 * land) + p[3] + p[4] + p[5]
+        cont + p[MOUNTAINS] * (0.35 + 0.65 * land) + p[HILLS] * (0.5 + 0.5 * land) + p[3] + p[4] + p[5] - self.datum
     }
 
     /// Height above the reference sphere (m) with every octave ≥ `min_wl`.
@@ -298,5 +306,16 @@ mod tests {
         let d1 = (d0 * RADIUS + DVec3::new(0.0025, 0.0, 0.0)).normalize();
         let dh = (t.height(d0, 0.005) - t.height(d1, 0.005)).abs();
         assert!(dh < 0.02, "dh = {dh}");
+    }
+
+    #[test]
+    #[ignore]
+    fn print_height_percentiles() {
+        let t = terrain();
+        let mut h: Vec<f64> = (0..20_000).map(|i| t.height(fib(i, 20_000), 50.0)).collect();
+        h.sort_by(f64::total_cmp);
+        for p in [0, 5, 10, 20, 30, 40, 50, 70, 90, 100] {
+            println!("p{p}: {:.0} m", h[(p * (h.len() - 1)) / 100]);
+        }
     }
 }

@@ -22,7 +22,7 @@ pub const FRAMES_IN_FLIGHT: u64 = 2;
 /// Regions with moved corners refine until one voxel is bigger than this on screen.
 pub const EDIT_VOXEL_PX: f64 = 2.0;
 
-/// Per-draw data read by the vertex shader (std430, 48 bytes).
+/// Per-draw data read by the vertex shader (std430, 64 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct TileGpu {
@@ -33,6 +33,9 @@ pub struct TileGpu {
     pub base_vertex: i32,
     pub limit: [f32; 2], // face end relative to tile origin (clamping)
     pub _pad: [f32; 2],
+    /// xyz: unit direction of the tile origin, w: its altitude (m). Lets the shader
+    /// get a vertex's altitude to < 1 mm without f32 planet-scale coordinates.
+    pub up_alt: [f32; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -81,6 +84,7 @@ pub struct View {
 #[derive(Default, Clone, Copy)]
 pub struct Stats {
     pub drawn: usize,
+    pub water: usize,
     pub cached: usize,
     pub in_flight: usize,
     pub queued: usize,
@@ -137,6 +141,8 @@ pub struct Lod {
     requests: Vec<(f64, TileKey)>,
     pub edits: Arc<RwLock<Edits>>,
     pub threshold_px: f64,
+    /// Sea level (m): tiles whose relief dips below it also get a water draw.
+    pub sea_level: f64,
     pub frame: u64,
     pub stats: Stats,
 }
@@ -193,6 +199,7 @@ impl Lod {
             requests: Vec::new(),
             edits,
             threshold_px: 12.0,
+            sea_level: 0.0,
             frame: 0,
             stats: Stats::default(),
         }
@@ -367,7 +374,7 @@ impl Lod {
             && (err > self.threshold_px || (err / key.step() as f64 > EDIT_VOXEL_PX && self.edited.contains(&key)))
     }
 
-    fn visit(&mut self, ctx: &Ctx, key: TileKey, out: &mut Vec<(TileKey, Ready)>) {
+    fn visit(&mut self, ctx: &Ctx, key: TileKey, out: &mut Vec<(TileKey, Ready, f64)>) {
         let b = self.entry(key).bounds;
         if !Self::visible(ctx, b) {
             return;
@@ -396,7 +403,8 @@ impl Lod {
             }
         }
         if ready {
-            out.push((key, self.tiles[&key].ready.unwrap()));
+            let e = &self.tiles[&key];
+            out.push((key, e.ready.unwrap(), e.h.0));
         }
     }
 
@@ -429,8 +437,9 @@ impl Lod {
         self.requests.clear();
     }
 
-    /// Select, request and emit the tiles to draw this frame.
-    pub fn update(&mut self, v: &View, out_gpu: &mut Vec<TileGpu>, out_slots: &mut Vec<u32>) {
+    /// Select, request and emit the tiles to draw this frame, plus the subset (indices
+    /// into `out_gpu`) that reaches below sea level and needs a water draw.
+    pub fn update(&mut self, v: &View, out_gpu: &mut Vec<TileGpu>, out_slots: &mut Vec<u32>, out_water: &mut Vec<u32>) {
         self.frame += 1;
         self.collect_done();
         self.pool.recycle(self.frame);
@@ -465,9 +474,15 @@ impl Lod {
 
         out_gpu.clear();
         out_slots.clear();
+        out_water.clear();
         let mut finest = ROOT_LEVEL;
-        for (key, r) in draws {
+        for (key, r, h_min) in draws {
             finest = finest.min(key.level);
+            if h_min < self.sea_level {
+                out_water.push(out_gpu.len() as u32);
+            }
+            let c_len = r.center.length();
+            let up = r.center / c_len;
             let (x0, _, y0, _) = key.extent();
             out_gpu.push(TileGpu {
                 offset: (r.center - v.pos).as_vec3().to_array(),
@@ -477,10 +492,12 @@ impl Lod {
                 base_vertex: (r.slot as usize * TILE_VERTS) as i32,
                 limit: [(N - x0) as f32, (N - y0) as f32],
                 _pad: [0.0; 2],
+                up_alt: [up.x as f32, up.y as f32, up.z as f32, (c_len - RADIUS) as f32],
             });
             out_slots.push(r.slot);
         }
         self.stats.drawn = out_gpu.len();
+        self.stats.water = out_water.len();
         self.stats.cached = self.tiles.values().filter(|e| e.ready.is_some()).count();
         self.stats.in_flight = self.in_flight;
         self.stats.finest_level = finest;

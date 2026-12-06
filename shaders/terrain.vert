@@ -1,4 +1,7 @@
 #version 460
+// Shared by the terrain and water pipelines (specialization constant WATER).
+
+layout(constant_id = 0) const bool WATER = false;
 
 layout(location = 0) in vec3 inPos;      // relative to tile origin
 layout(location = 1) in vec2 inNormalOct; // snorm16x2 octahedral
@@ -7,6 +10,7 @@ struct Tile {
     vec4 offsetStep;      // xyz: tile origin - camera, w: voxels per quad
     ivec4 originFaceBase; // xy: absolute voxel origin, z: face, w: base vertex
     vec4 limit;           // xy: face end relative to origin
+    vec4 upAlt;           // xyz: unit direction of the tile origin, w: its altitude (m)
 };
 layout(std430, set = 0, binding = 0) readonly buffer Tiles { Tile tiles[]; };
 
@@ -14,15 +18,15 @@ layout(push_constant) uniform PC {
     mat4 viewProj; // rotation-only view (camera at origin) * reversed-Z infinite proj
     vec4 sunDir;
     vec4 target;   // xyz: picked corner relative to camera, w: highlight radius
-    vec4 params;   // xy: viewport size, z: grid on/off, w: voxel size (m)
-    vec4 camPos;   // xyz: camera in planet frame (f32: colouring only), w: radius
+    vec4 params;   // xy: viewport size, z: grid on/off, w: sea level (m)
+    vec4 camPos;   // xyz: camera in planet frame, w: planet radius
 } pc;
 
 layout(location = 0) out vec3 vRel;
 layout(location = 1) out vec3 vNormal;
 layout(location = 2) out vec2 vGrid;
 layout(location = 3) flat out ivec3 vOriginFace;
-layout(location = 4) out float vAlt;
+layout(location = 4) out float vAlt; // terrain altitude (m); under water: depth = sea - vAlt
 layout(location = 5) out vec3 vUp;
 
 const int GRID_V = 33;
@@ -50,12 +54,25 @@ void main() {
     }
     // Lattice coordinates in voxels, derived from the vertex index (not stored).
     vGrid = min(vec2(ij) * t.offsetStep.w, t.limit.xy);
+
+    // Altitude relative to the tile origin, to 2nd order: |C + p| - R with C the tile
+    // origin, without ever forming planet-scale f32 coordinates (mm-exact).
+    vec3 n = t.upAlt.xyz;
+    float rc = pc.camPos.w + t.upAlt.w;
+    float np = dot(n, inPos);
+    float alt = t.upAlt.w + np + (dot(inPos, inPos) - np * np) / (2.0 * rc);
+    vec3 up = normalize(n * rc + inPos);
+
     vec3 rel = inPos + t.offsetStep.xyz;
+    if (WATER) {
+        // Same tile, projected onto the sea surface; where the ground is higher the
+        // water ends up below it and the depth test hides it.
+        rel += up * (pc.params.w - alt);
+    }
     vRel = rel;
     vNormal = octDecode(inNormalOct);
     vOriginFace = t.originFaceBase.xyz;
-    vec3 world = rel + pc.camPos.xyz;
-    vAlt = length(world) - pc.camPos.w;
-    vUp = normalize(world);
+    vAlt = alt;
+    vUp = up;
     gl_Position = pc.viewProj * vec4(rel, 1.0);
 }

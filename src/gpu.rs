@@ -67,6 +67,7 @@ pub struct Gpu {
     dpool: vk::DescriptorPool,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
+    pipeline_water: vk::Pipeline,
     frames: Vec<Frame>,
     index_buf: Buffer,
     pub arena: Buffer,
@@ -192,6 +193,7 @@ impl Gpu {
                 dpool,
                 layout,
                 pipeline: vk::Pipeline::null(),
+                pipeline_water: vk::Pipeline::null(),
                 frames: vec![],
                 index_buf: Buffer { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut() },
                 arena: Buffer { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut() },
@@ -207,11 +209,22 @@ impl Gpu {
                 vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R32G32B32_SFLOAT, offset: 0 },
                 vk::VertexInputAttributeDescription { location: 1, binding: 0, format: vk::Format::R16G16_SNORM, offset: 12 },
             ];
+            let vs = include_bytes!(concat!(env!("OUT_DIR"), "/terrain.vert.spv"));
+            let stride = std::mem::size_of::<Vertex>() as u32;
             gpu.pipeline = gpu.build_pipeline(
-                include_bytes!(concat!(env!("OUT_DIR"), "/terrain.vert.spv")),
-                std::mem::size_of::<Vertex>() as u32,
+                vs,
+                include_bytes!(concat!(env!("OUT_DIR"), "/terrain.frag.spv")),
+                stride,
                 &coarse_attrs,
-                vk::CullModeFlags::BACK,
+                false,
+            );
+            // Water: same tiles and vertex shader (specialised), blended, no depth write.
+            gpu.pipeline_water = gpu.build_pipeline(
+                vs,
+                include_bytes!(concat!(env!("OUT_DIR"), "/water.frag.spv")),
+                stride,
+                &coarse_attrs,
+                true,
             );
             // Geometry: shared index buffer + vertex slot arena. Host-visible so mesher
             // threads write straight into it; device-local too when the GPU offers it
@@ -247,7 +260,7 @@ impl Gpu {
                     vk::BufferUsageFlags::STORAGE_BUFFER,
                 );
                 let indirect = gpu.host_buffer(
-                    (MAX_DRAWS * std::mem::size_of::<vk::DrawIndexedIndirectCommand>()) as u64,
+                    (2 * MAX_DRAWS * std::mem::size_of::<vk::DrawIndexedIndirectCommand>()) as u64,
                     vk::BufferUsageFlags::INDIRECT_BUFFER,
                 );
                 let dsls = [dsl];
@@ -452,9 +465,10 @@ impl Gpu {
     fn build_pipeline(
         &self,
         vs_bytes: &[u8],
+        fs_bytes: &[u8],
         stride: u32,
         attrs: &[vk::VertexInputAttributeDescription],
-        cull: vk::CullModeFlags,
+        water: bool,
     ) -> vk::Pipeline {
         unsafe {
             let load = |bytes: &[u8]| {
@@ -462,9 +476,16 @@ impl Gpu {
                 self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).unwrap()
             };
             let vs = load(vs_bytes);
-            let fs = load(include_bytes!(concat!(env!("OUT_DIR"), "/terrain.frag.spv")));
+            let fs = load(fs_bytes);
+            let spec_data = (water as u32).to_ne_bytes();
+            let spec_map = [vk::SpecializationMapEntry { constant_id: 0, offset: 0, size: 4 }];
+            let spec = vk::SpecializationInfo::default().map_entries(&spec_map).data(&spec_data);
             let stages = [
-                vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::VERTEX)
+                    .module(vs)
+                    .name(c"main")
+                    .specialization_info(&spec),
                 vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fs).name(c"main"),
             ];
             let bindings = [vk::VertexInputBindingDescription {
@@ -479,15 +500,23 @@ impl Gpu {
             let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
             let rs = vk::PipelineRasterizationStateCreateInfo::default()
                 .polygon_mode(vk::PolygonMode::FILL)
-                .cull_mode(cull)
+                .cull_mode(if water { vk::CullModeFlags::NONE } else { vk::CullModeFlags::BACK })
                 .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
                 .line_width(1.0);
             let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
             let ds = vk::PipelineDepthStencilStateCreateInfo::default()
                 .depth_test_enable(true)
-                .depth_write_enable(true)
+                .depth_write_enable(!water)
                 .depth_compare_op(vk::CompareOp::GREATER); // reversed Z
-            let cba = [vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA)];
+            let cba = [vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(vk::ColorComponentFlags::RGBA)
+                .blend_enable(water)
+                .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .alpha_blend_op(vk::BlendOp::ADD)];
             let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&cba);
             let dyns = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
             let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
@@ -524,27 +553,35 @@ impl Gpu {
         unsafe { self.device.wait_for_fences(&[f.fence], true, u64::MAX).unwrap() };
     }
 
-    pub fn upload(&mut self, tiles: &[TileGpu], slots: &[u32]) -> u32 {
+    /// Per-draw records + indirect commands: terrain draws, then the water draws (a
+    /// subset of the same tiles). Returns (terrain, water) draw counts.
+    pub fn upload(&mut self, tiles: &[TileGpu], slots: &[u32], water: &[u32]) -> (u32, u32) {
         let n = tiles.len().min(MAX_DRAWS);
         let f = &self.frames[self.frame_idx];
+        let cmd = |i: usize| vk::DrawIndexedIndirectCommand {
+            index_count: mesh::tile_indices_len(),
+            instance_count: 1,
+            first_index: 0,
+            vertex_offset: (slots[i] as usize * TILE_VERTS) as i32,
+            first_instance: i as u32, // -> gl_InstanceIndex = per-draw tile record
+        };
+        let mut w = 0;
         unsafe {
             std::ptr::copy_nonoverlapping(tiles.as_ptr(), f.tiles.ptr as *mut TileGpu, n);
-            let cmds = std::slice::from_raw_parts_mut(f.indirect.ptr as *mut vk::DrawIndexedIndirectCommand, n);
-            for (i, c) in cmds.iter_mut().enumerate() {
-                *c = vk::DrawIndexedIndirectCommand {
-                    index_count: mesh::tile_indices_len(),
-                    instance_count: 1,
-                    first_index: 0,
-                    vertex_offset: (slots[i] as usize * TILE_VERTS) as i32,
-                    first_instance: i as u32, // -> gl_InstanceIndex = per-draw tile record
-                };
+            let cmds = std::slice::from_raw_parts_mut(f.indirect.ptr as *mut vk::DrawIndexedIndirectCommand, 2 * n);
+            for i in 0..n {
+                cmds[i] = cmd(i);
+            }
+            for &i in water.iter().filter(|&&i| (i as usize) < n) {
+                cmds[n + w] = cmd(i as usize);
+                w += 1;
             }
         }
-        n as u32
+        (n as u32, w as u32)
     }
 
     /// Record, submit and present. Returns the path written if a capture was taken.
-    pub fn end_frame(&mut self, push: &Push, draws: u32, capture: Option<&Path>) -> Option<PathBuf> {
+    pub fn end_frame(&mut self, push: &Push, draws: (u32, u32), capture: Option<&Path>) -> Option<PathBuf> {
         if self.needs_resize {
             return None;
         }
@@ -630,20 +667,24 @@ impl Gpu {
                 }],
             );
             d.cmd_set_scissor(cmd, 0, &[area]);
-            if draws > 0 {
-                // The whole planet in one indirect draw.
-                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
+            // The whole planet in one indirect draw, then the water in a second one.
+            let stride = std::mem::size_of::<vk::DrawIndexedIndirectCommand>() as u32;
+            let bytes = std::slice::from_raw_parts(push as *const Push as *const u8, std::mem::size_of::<Push>());
+            for (pipe, first, count) in [(self.pipeline, 0, draws.0), (self.pipeline_water, draws.0, draws.1)] {
+                if count == 0 {
+                    continue;
+                }
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe);
                 d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[desc], &[]);
                 d.cmd_bind_vertex_buffers(cmd, 0, &[self.arena.buf], &[0]);
                 d.cmd_bind_index_buffer(cmd, self.index_buf.buf, 0, vk::IndexType::UINT16);
-                let bytes = std::slice::from_raw_parts(push as *const Push as *const u8, std::mem::size_of::<Push>());
                 d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, bytes);
-                let stride = std::mem::size_of::<vk::DrawIndexedIndirectCommand>() as u32;
+                let base = (first * stride) as u64;
                 if self.mdi {
-                    d.cmd_draw_indexed_indirect(cmd, indirect, 0, draws, stride);
+                    d.cmd_draw_indexed_indirect(cmd, indirect, base, count, stride);
                 } else {
-                    for i in 0..draws {
-                        d.cmd_draw_indexed_indirect(cmd, indirect, (i * stride) as u64, 1, stride);
+                    for i in 0..count {
+                        d.cmd_draw_indexed_indirect(cmd, indirect, base + (i * stride) as u64, 1, stride);
                     }
                 }
             }
@@ -796,6 +837,7 @@ impl Drop for Gpu {
             self.destroy_buffer(&self.index_buf);
             self.destroy_buffer(&self.arena);
             self.device.destroy_pipeline(self.pipeline, None);
+            self.device.destroy_pipeline(self.pipeline_water, None);
 
             self.device.destroy_pipeline_layout(self.layout, None);
             self.device.destroy_descriptor_pool(self.dpool, None);

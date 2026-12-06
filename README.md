@@ -18,7 +18,8 @@ Requiert `glslc` (shaderc) pour compiler les shaders au build.
 |---|---|
 | clic gauche | capturer la souris (Échap pour relâcher) |
 | ZQSD / WASD, Espace, C | se déplacer (vitesse ∝ altitude), Maj = ×5, molette = multiplicateur |
-| 1 / 2 / 3 / 4 / 5 | orbite · 1,7 m · 3,5 cm · au-dessus du plus haut sommet · coin du cube |
+| 1 … 6 | orbite · 1,7 m · 3,5 cm · au-dessus du plus haut sommet · coin du cube · rivage |
+| `[` / `]` | baisser / monter le niveau de la mer (10 m, Maj = 100 m) |
 | E / Q | monter / descendre le coin visé (point rouge) |
 | flèches | glisser le coin visé dans le plan de la surface |
 | R / Retour arrière | réinitialiser le coin / tous les coins |
@@ -59,6 +60,21 @@ la surface est continue, sans marches. Les voxels se cisaillent dans les pentes 
 règle ×1,5 tient naturellement sur ce relief (test `voxel_stretch_on_relief`). Les coins
 déplacés à la main (±0,25 voxel) s'ajoutent par-dessus.
 
+## Eau
+
+Une simple surface : la mer est la sphère d'altitude 0, et elle n'apparaît que là où le sol
+est plus bas. Le zéro d'altitude est placé au 30ᵉ centile du relief, donc environ 30 % de la
+surface est sous l'eau (fonds jusqu'à ~−630 m) ; `[` et `]` déplacent le niveau en direct.
+
+- Pas de maillage dédié : les tuiles dont le relief descend sous le niveau de la mer (connu
+  grâce à leurs bornes d'altitude) sont redessinées une seconde fois, projetées sur la
+  surface de la mer. C'est le même vertex shader, spécialisé par une *specialization
+  constant*. Là où le sol est plus haut, l'eau passe dessous et le test de profondeur la cache.
+- L'altitude de chaque sommet est calculée au second ordre depuis l'origine de la tuile
+  (précise au millimètre sans coordonnées f32 à l'échelle de la planète).
+- Couleur selon la profondeur d'eau (turquoise transparent au bord, bleu sombre au large),
+  reflet du ciel (Fresnel de Schlick) et reflet du soleil.
+
 ## Architecture
 
 **Ordres de grandeur.** ~8·10¹⁵ voxels en surface, ~7·10²² en volume : rien ne peut être stocké
@@ -92,7 +108,7 @@ sont recyclés qu'une fois sortis des frames en vol. Les tan() de la projection 
 normale octaédrique snorm16×2) ; les coordonnées du réseau ne sont pas stockées mais déduites de
 `gl_VertexIndex`. Positions en f64 côté CPU, rendu relatif à la caméra (le 2,5 mm reste exact à
 63 km du centre), profondeur inversée infinie en D32F (plan proche à 0,5 mm). Un index buffer
-partagé, **un seul `vkCmdDrawIndexedIndirect` pour toute la planète**. Les bordures sont tracées
+partagé, **un `vkCmdDrawIndexedIndirect` pour toute la planète**, plus un pour l'eau. Les bordures sont tracées
 analytiquement dans le fragment shader (anticrénelage par `fwidth`, fondu quand un voxel fait
 moins de ~3 px) : voxel (noir), bloc de 32 (orange), bloc de 1024 (cyan).
 
