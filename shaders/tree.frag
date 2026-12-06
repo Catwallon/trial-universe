@@ -1,0 +1,82 @@
+#version 460
+// Pine bark / needles / billboards: alpha-tested PBR with needle translucency.
+
+layout(location = 0) in vec3 vRel;
+layout(location = 1) in vec3 vNormal;
+layout(location = 2) in vec2 vUV;
+layout(location = 3) flat in int vMat; // 0 bark, 1 needles, 2 + species: billboard
+layout(location = 4) in float vAO;
+layout(location = 5) in vec3 vUp;
+
+layout(push_constant) uniform PC {
+    mat4 viewProj;
+    vec4 sunDir;
+    vec4 target;
+    vec4 params;
+    vec4 camPos;
+} pc;
+
+// Layers: 0 bark, 1 needles. Maps: albedo (alpha = opacity), normal, (AO, rough, SSS).
+layout(set = 0, binding = 4) uniform sampler2DArray detAlbedo;
+layout(set = 0, binding = 5) uniform sampler2DArray detNormal;
+layout(set = 0, binding = 6) uniform sampler2DArray detOrs;
+// One layer per species.
+layout(set = 0, binding = 7) uniform sampler2DArray bbAlbedo;
+layout(set = 0, binding = 8) uniform sampler2DArray bbNormal;
+layout(set = 0, binding = 9) uniform sampler2DArray bbOrs;
+
+layout(location = 0) out vec4 outColor;
+
+const vec3 SUN = vec3(1.0, 0.96, 0.90) * 2.0;
+const vec3 SKY = vec3(0.32, 0.45, 0.68) * 0.7;
+const vec3 BOUNCE = vec3(0.16, 0.13, 0.10) * 0.6;
+
+vec3 aces(vec3 x) {
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+void main() {
+    bool bb = vMat >= 2;
+    vec3 uvw = vec3(vUV, float(bb ? vMat - 2 : vMat));
+    vec4 a = bb ? texture(bbAlbedo, uvw) : texture(detAlbedo, uvw);
+    // Alpha-tested foliage thins out in small mips (averaged coverage drops below the
+    // threshold): boost alpha with the mip level so trees stay full at a distance.
+    float lod = bb ? textureQueryLod(bbAlbedo, vUV).x : textureQueryLod(detAlbedo, vUV).x;
+    a.a *= 1.0 + max(lod, 0.0) * 0.25;
+    if (a.a < 0.5) discard;
+    vec3 nt = (bb ? texture(bbNormal, uvw) : texture(detNormal, uvw)).xyz * 2.0 - 1.0;
+    nt.y = -nt.y; // OpenGL-convention normal map, v flipped at conversion
+    vec3 ors = (bb ? texture(bbOrs, uvw) : texture(detOrs, uvw)).rgb;
+
+    vec3 N = normalize(vNormal);
+    if (!gl_FrontFacing) N = -N; // two-sided leaves
+    vec3 dp1 = dFdx(vRel), dp2 = dFdy(vRel);
+    vec2 du1 = dFdx(vUV), du2 = dFdy(vUV);
+    vec3 dp2perp = cross(dp2, N), dp1perp = cross(N, dp1);
+    vec3 T = dp2perp * du1.x + dp1perp * du2.x;
+    vec3 B = dp2perp * du1.y + dp1perp * du2.y;
+    float im = inversesqrt(max(max(dot(T, T), dot(B, B)), 1e-30));
+    vec3 Nw = normalize(mat3(T * im, B * im, N) * nt);
+
+    vec3 V = normalize(-vRel);
+    vec3 L = pc.sunDir.xyz;
+    vec3 up = normalize(vUp);
+    float ndl = max(dot(Nw, L), 0.0);
+    vec3 H = normalize(V + L);
+    float rough = max(ors.g, 0.45);
+    float a2 = rough * rough * rough * rough;
+    float ndh = max(dot(Nw, H), 0.0);
+    float D = a2 / (3.14159 * pow(ndh * ndh * (a2 - 1.0) + 1.0, 2.0));
+    float F = 0.04 + 0.96 * pow(1.0 - max(dot(H, V), 0.0), 5.0);
+    float spec = D * F * 0.25 * ndl;
+
+    // Light through the needles (back-lit glow), weighted by the subsurface map.
+    float back = max(dot(-Nw, L), 0.0);
+    float forwardScatter = pow(max(dot(V, -L), 0.0), 4.0);
+    vec3 trans = a.rgb * ors.b * (0.2 * back + 0.5 * forwardScatter) * vec3(0.85, 1.0, 0.7);
+
+    float ao = ors.r * mix(0.35, 1.0, vAO);
+    vec3 ambient = a.rgb * mix(BOUNCE, SKY, dot(Nw, up) * 0.5 + 0.5) * ao;
+    vec3 col = (a.rgb * ndl + spec + trans) * SUN * mix(0.6, 1.0, ao) + ambient;
+    outColor = vec4(aces(col), 1.0);
+}

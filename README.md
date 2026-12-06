@@ -7,13 +7,14 @@ naturelles.
 
 ```bash
 ./tools/fetch_materials.sh          # une fois : télécharge les matériaux (~106 Mo, CC0)
+./tools/convert_trees.py ~/Downloads/pine-trees-pack-lowpoly-game-ready-lods   # une fois : arbres
 cargo run --release                 # vue orbitale
 cargo run --release -- --preset 3   # à 60 cm du sol
 cargo test --release
 ```
 
 Requiert `glslc` (shaderc) pour compiler les shaders au build. Sans les matériaux, le jeu tourne
-avec des couleurs unies.
+avec des couleurs unies ; sans le pack d'arbres, sans arbres.
 
 ## Contrôles
 
@@ -21,7 +22,7 @@ avec des couleurs unies.
 |---|---|
 | clic gauche | capturer la souris (Échap pour relâcher) |
 | ZQSD / WASD, Espace, C | se déplacer (vitesse ∝ altitude), Maj = ×5, molette = multiplicateur |
-| 1 … 8 | orbite · prairie à 1,7 m · prairie à 60 cm · au-dessus du plus haut sommet · coin du cube · rivage · désert · pente rocheuse |
+| 1 … 9, 0 | orbite · prairie à 1,7 m · prairie à 60 cm · au-dessus du plus haut sommet · coin du cube · rivage · désert · pente rocheuse · dans une forêt · au-dessus d'une lisière (120 m) |
 | `[` / `]` | baisser / monter le niveau de la mer (10 m, Maj = 100 m) |
 | E / Q | monter / descendre le coin visé (point rouge) |
 | flèches | glisser le coin visé dans le plan de la surface |
@@ -102,6 +103,30 @@ télécharge dans `assets/` (hors git).
   hauteur jusqu'à 15 m, GGX, ciel hémisphérique, occlusion ambiante, anticrénelage spéculaire
   géométrique, tone mapping ACES, anisotrope 16×, mipmaps générés sur GPU.
 - Soleil local : 40° au-dessus de l'horizon où que l'on soit (pas de cycle jour/nuit).
+
+## Arbres (`trees.rs`, `tools/convert_trees.py`, `shaders/tree.*`)
+
+Pack « pine trees, lowpoly, game ready, LODs » : 15 pins (jeunes plants 1,5 m, petits 4 m, moyens
+10–14 m, grands 16–20 m, très grands 30 m), chacun en 3 maillages LOD + un billboard, écorce et
+aiguilles PBR (opacité, normales, rugosité, occlusion, translucidité).
+
+- **Conversion** : `tools/fbx.py` est un petit lecteur de FBX binaire (nœuds, propriétés, tableaux
+  zlib) ; `convert_trees.py` triangule, dé-indexe les attributs, passe de Z-up à Y-up et écrit
+  `assets/trees/trees.bin` + les textures (hors git).
+- **Placement procédural, déterministe** : la planète est découpée en cellules de 32 m (8×8
+  candidats sur une grille de 4 m avec jitter). La probabilité vient d'un champ de **forêts**
+  (taches de quelques km aux lisières découpées, partagé avec les shaders) et, hors forêt, d'une
+  faible probabilité d'**arbres isolés** (≈ 1 pour 1000 m²). Les arbres ne poussent que sur
+  l'herbe : ni plage, ni désert, ni pente rocheuse (> 12° à l'échelle du paysage), ni calotte
+  polaire. Grands pins au cœur des forêts, jeunes en lisière, mélange pour les isolés ; taille
+  ±15 %, rotation aléatoire, troncs alignés sur la verticale locale.
+- Les cellules sont générées sur 2 threads, en cache, à partir des tuiles de terrain dessinées
+  (déjà culled) ; chaque arbre choisit son LOD selon sa distance × sa taille (maillages jusqu'à
+  ~80 m pour un pin de 16 m, billboard jusqu'à 1,5 km) ; un draw instancié par espèce × LOD.
+- **Rendu** : alpha-test des aiguilles dont l'alpha est renforcé dans les petites mips (les
+  arbres ne se dégarnissent pas au loin), feuillage double face, translucidité à contre-jour,
+  occlusion ambiante cuite. Sous les forêts, la canopée assombrit le sol ; au-delà de la portée
+  des arbres, la forêt reste visible comme une teinte sombre du terrain.
 
 ## Eau
 

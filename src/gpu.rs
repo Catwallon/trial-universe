@@ -4,6 +4,7 @@
 use crate::lod::{FRAMES_IN_FLIGHT, TileGpu};
 use crate::materials::Materials;
 use crate::mesh::{self, TILE_VERTS, Vertex};
+use crate::trees::{self, Bucket, TreeAssets, TreeInstance, TreeVertex};
 use ash::{Device, Entry, Instance, khr, vk};
 use std::ffi::CStr;
 use std::path::{Path, PathBuf};
@@ -46,6 +47,7 @@ struct Frame {
     fence: vk::Fence,
     tiles: Buffer,
     indirect: Buffer,
+    trees: Buffer,
     desc: vk::DescriptorSet,
 }
 
@@ -80,6 +82,12 @@ pub struct Gpu {
     pipeline_water: vk::Pipeline,
     /// Voxel tiles near the camera: tessellated + displaced (None without the feature).
     pipeline_tess: Option<vk::Pipeline>,
+    pipeline_tree: vk::Pipeline,
+    tree_vb: Buffer,
+    tree_ib: Buffer,
+    /// (first index, index count, vertex offset) per species × LOD.
+    tree_meshes: Vec<[(u32, u32, i32); trees::LODS]>,
+    tree_draws: Vec<Bucket>,
     frames: Vec<Frame>,
     index_buf: Buffer,
     pub arena: Buffer,
@@ -101,7 +109,7 @@ fn find_mem(props: &vk::PhysicalDeviceMemoryProperties, bits: u32, flags: vk::Me
 }
 
 impl Gpu {
-    pub fn new(window: &Window, materials: &Materials) -> Self {
+    pub fn new(window: &Window, materials: &Materials, tree_assets: Option<&TreeAssets>) -> Self {
         unsafe {
             let entry = Entry::load().expect("Vulkan loader not found");
             let display = window.display_handle().unwrap().as_raw();
@@ -185,13 +193,19 @@ impl Gpu {
                 tex(1),
                 tex(2),
                 tex(3),
+                tex(4),
+                tex(5),
+                tex(6),
+                tex(7),
+                tex(8),
+                tex(9),
             ];
             let dsl = device
                 .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding), None)
                 .unwrap();
             let pool_sizes = [
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: FIF as u32 },
-                vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 3 * FIF as u32 },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 9 * FIF as u32 },
             ];
             let dpool = device
                 .create_descriptor_pool(
@@ -237,6 +251,11 @@ impl Gpu {
                 pipeline: vk::Pipeline::null(),
                 pipeline_water: vk::Pipeline::null(),
                 pipeline_tess: None,
+                pipeline_tree: vk::Pipeline::null(),
+                tree_vb: Buffer { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut() },
+                tree_ib: Buffer { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut() },
+                tree_meshes: vec![],
+                tree_draws: vec![],
                 frames: vec![],
                 index_buf: Buffer { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut() },
                 arena: Buffer { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut() },
@@ -258,12 +277,16 @@ impl Gpu {
                 vk::VertexInputAttributeDescription { location: 2, binding: 0, format: vk::Format::R8G8B8A8_UNORM, offset: 16 },
             ];
             let vs = include_bytes!(concat!(env!("OUT_DIR"), "/terrain.vert.spv"));
-            let stride = std::mem::size_of::<Vertex>() as u32;
+            let stride = [vk::VertexInputBindingDescription {
+                binding: 0,
+                stride: std::mem::size_of::<Vertex>() as u32,
+                input_rate: vk::VertexInputRate::VERTEX,
+            }];
             gpu.pipeline = gpu.build_pipeline(
                 vs,
                 include_bytes!(concat!(env!("OUT_DIR"), "/terrain.frag.spv")),
                 None,
-                stride,
+                &stride,
                 &coarse_attrs,
                 false,
                 false,
@@ -277,7 +300,7 @@ impl Gpu {
                         include_bytes!(concat!(env!("OUT_DIR"), "/terrain.tesc.spv")),
                         include_bytes!(concat!(env!("OUT_DIR"), "/terrain.tese.spv")),
                     )),
-                    stride,
+                    &stride,
                     &coarse_attrs,
                     false,
                     wire,
@@ -288,7 +311,7 @@ impl Gpu {
                 vs,
                 include_bytes!(concat!(env!("OUT_DIR"), "/water.frag.spv")),
                 None,
-                stride,
+                &stride,
                 &coarse_attrs,
                 true,
                 false,
@@ -302,6 +325,37 @@ impl Gpu {
             let arena_size = ARENA_SLOTS as u64 * (TILE_VERTS * std::mem::size_of::<Vertex>()) as u64;
             gpu.arena = gpu.host_buffer(arena_size, vk::BufferUsageFlags::VERTEX_BUFFER);
             gpu.upload_materials(materials);
+            gpu.upload_trees(tree_assets);
+            // Trees: per-vertex mesh (binding 0) + per-instance transform (binding 1).
+            let tree_bindings = [
+                vk::VertexInputBindingDescription {
+                    binding: 0,
+                    stride: std::mem::size_of::<TreeVertex>() as u32,
+                    input_rate: vk::VertexInputRate::VERTEX,
+                },
+                vk::VertexInputBindingDescription {
+                    binding: 1,
+                    stride: std::mem::size_of::<TreeInstance>() as u32,
+                    input_rate: vk::VertexInputRate::INSTANCE,
+                },
+            ];
+            let tree_attrs = [
+                vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R32G32B32_SFLOAT, offset: 0 },
+                vk::VertexInputAttributeDescription { location: 1, binding: 0, format: vk::Format::R16G16_SNORM, offset: 12 },
+                vk::VertexInputAttributeDescription { location: 2, binding: 0, format: vk::Format::R32G32_SFLOAT, offset: 16 },
+                vk::VertexInputAttributeDescription { location: 3, binding: 0, format: vk::Format::R8G8B8A8_UNORM, offset: 24 },
+                vk::VertexInputAttributeDescription { location: 4, binding: 1, format: vk::Format::R32G32B32A32_SFLOAT, offset: 0 },
+                vk::VertexInputAttributeDescription { location: 5, binding: 1, format: vk::Format::R32G32B32A32_SFLOAT, offset: 16 },
+            ];
+            gpu.pipeline_tree = gpu.build_pipeline(
+                include_bytes!(concat!(env!("OUT_DIR"), "/tree.vert.spv")),
+                include_bytes!(concat!(env!("OUT_DIR"), "/tree.frag.spv")),
+                None,
+                &tree_bindings,
+                &tree_attrs,
+                false,
+                false,
+            );
 
             for _ in 0..FIF {
                 let pool = gpu
@@ -364,21 +418,30 @@ impl Gpu {
                     );
                 }
                 gpu.device.update_descriptor_sets(&writes, &[]);
-                gpu.frames.push(Frame { pool, cmd, image_available, fence, tiles, indirect, desc });
+                let trees = gpu.host_buffer(
+                    (trees::MAX_INSTANCES * std::mem::size_of::<TreeInstance>()) as u64,
+                    vk::BufferUsageFlags::VERTEX_BUFFER,
+                );
+                gpu.frames.push(Frame { pool, cmd, image_available, fence, tiles, indirect, trees, desc });
             }
             gpu
         }
     }
 
-    /// Upload the material arrays: staging copy of all layers, then the full mip chain
-    /// generated on the GPU by successive linear blits.
-    unsafe fn upload_materials(&mut self, m: &Materials) {
+    /// Upload texture arrays (`layers` × size² RGBA8 each): staging copy of all layers,
+    /// then the full mip chain generated on the GPU by successive linear blits.
+    unsafe fn upload_arrays(
+        &self,
+        size: u32,
+        layers: u32,
+        maps: &[(&[u8], vk::Format)],
+    ) -> Vec<(vk::Image, vk::DeviceMemory, vk::ImageView)> {
         unsafe {
             let d = &self.device;
-            let size = m.size;
+            let mut out = Vec::new();
             let mips = 32 - size.leading_zeros();
             let layer_bytes = (size * size * 4) as usize;
-            let total = layer_bytes * m.layers as usize;
+            let total = layer_bytes * layers as usize;
             let staging = self.host_buffer(total as u64, vk::BufferUsageFlags::TRANSFER_SRC);
             let pool = d
                 .create_command_pool(
@@ -388,12 +451,7 @@ impl Gpu {
                     None,
                 )
                 .unwrap();
-            let maps: [(&[u8], vk::Format); 3] = [
-                (&m.albedo, vk::Format::R8G8B8A8_SRGB),
-                (&m.normal, vk::Format::R8G8B8A8_UNORM),
-                (&m.orh, vk::Format::R8G8B8A8_UNORM),
-            ];
-            for (data, format) in maps {
+            for &(data, format) in maps {
                 let image = d
                     .create_image(
                         &vk::ImageCreateInfo::default()
@@ -401,7 +459,7 @@ impl Gpu {
                             .format(format)
                             .extent(vk::Extent3D { width: size, height: size, depth: 1 })
                             .mip_levels(mips)
-                            .array_layers(m.layers)
+                            .array_layers(layers)
                             .samples(vk::SampleCountFlags::TYPE_1)
                             .tiling(vk::ImageTiling::OPTIMAL)
                             .usage(
@@ -432,7 +490,7 @@ impl Gpu {
                     base_mip_level: mip,
                     level_count: count,
                     base_array_layer: 0,
-                    layer_count: m.layers,
+                    layer_count: layers,
                 };
                 let barrier = |mip: u32, count: u32, old, new, ss, sa, ds, da| {
                     let b = [vk::ImageMemoryBarrier2::default()
@@ -448,7 +506,7 @@ impl Gpu {
                 };
                 use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
                 barrier(0, mips, L::UNDEFINED, L::TRANSFER_DST_OPTIMAL, S::NONE, A::NONE, S::COPY, A::TRANSFER_WRITE);
-                let regions: Vec<_> = (0..m.layers)
+                let regions: Vec<_> = (0..layers)
                     .map(|l| {
                         vk::BufferImageCopy::default()
                             .buffer_offset((l as usize * layer_bytes) as u64)
@@ -469,7 +527,7 @@ impl Gpu {
                         aspect_mask: vk::ImageAspectFlags::COLOR,
                         mip_level: mip,
                         base_array_layer: 0,
-                        layer_count: m.layers,
+                        layer_count: layers,
                     };
                     let blit = vk::ImageBlit::default()
                         .src_subresource(layers(mip - 1))
@@ -496,10 +554,79 @@ impl Gpu {
                         None,
                     )
                     .unwrap();
-                self.textures.push((image, mem, view));
+                out.push((image, mem, view));
             }
             d.destroy_command_pool(pool, None);
             self.destroy_buffer(&staging);
+            out
+        }
+    }
+
+    /// Tree meshes (host-visible vertex / index buffers) and the 6 tree texture arrays
+    /// (bark + needles at 2K, one billboard layer per species at 512). Without the pack,
+    /// tiny transparent arrays keep the descriptors valid and nothing is drawn.
+    unsafe fn upload_trees(&mut self, a: Option<&TreeAssets>) {
+        unsafe {
+            let srgb = vk::Format::R8G8B8A8_SRGB;
+            let unorm = vk::Format::R8G8B8A8_UNORM;
+            match a {
+                Some(a) => {
+                    let t = &a.textures;
+                    let det = self.upload_arrays(
+                        t.detail_size,
+                        2,
+                        &[(&t.detail[0], srgb), (&t.detail[1], unorm), (&t.detail[2], unorm)],
+                    );
+                    let bb = self.upload_arrays(
+                        t.bb_size,
+                        a.species.len() as u32,
+                        &[(&t.billboard[0], srgb), (&t.billboard[1], unorm), (&t.billboard[2], unorm)],
+                    );
+                    self.textures.extend(det);
+                    self.textures.extend(bb);
+                    let vb = (a.vertices.len() * std::mem::size_of::<TreeVertex>()) as u64;
+                    self.tree_vb = self.host_buffer(vb, vk::BufferUsageFlags::VERTEX_BUFFER);
+                    std::ptr::copy_nonoverlapping(a.vertices.as_ptr() as *const u8, self.tree_vb.ptr, vb as usize);
+                    let ib = (a.indices.len() * 4) as u64;
+                    self.tree_ib = self.host_buffer(ib, vk::BufferUsageFlags::INDEX_BUFFER);
+                    std::ptr::copy_nonoverlapping(a.indices.as_ptr() as *const u8, self.tree_ib.ptr, ib as usize);
+                    self.tree_meshes = a.species.iter().map(|s| s.lods).collect();
+                }
+                None => {
+                    let empty = vec![0u8; 4 * 4 * 4 * 2];
+                    for layers in [2u32, 1] {
+                        let n = (4 * 4 * 4 * layers) as usize;
+                        let arr = self.upload_arrays(4, layers, &[(&empty[..n], srgb), (&empty[..n], unorm), (&empty[..n], unorm)]);
+                        self.textures.extend(arr);
+                    }
+                    self.tree_vb = self.host_buffer(64, vk::BufferUsageFlags::VERTEX_BUFFER);
+                    self.tree_ib = self.host_buffer(64, vk::BufferUsageFlags::INDEX_BUFFER);
+                }
+            }
+        }
+    }
+
+    /// This frame's tree instances, grouped in per-(species, LOD) buckets.
+    pub fn upload_tree_instances(&mut self, inst: &[TreeInstance], buckets: &[Bucket]) {
+        let n = inst.len().min(trees::MAX_INSTANCES);
+        let f = &self.frames[self.frame_idx];
+        unsafe { std::ptr::copy_nonoverlapping(inst.as_ptr(), f.trees.ptr as *mut TreeInstance, n) };
+        self.tree_draws.clear();
+        self.tree_draws.extend(buckets.iter().filter(|b| (b.first + b.count) as usize <= n && (b.species as usize) < self.tree_meshes.len()));
+    }
+
+    unsafe fn upload_materials(&mut self, m: &Materials) {
+        unsafe {
+            let arrays = self.upload_arrays(
+                m.size,
+                m.layers,
+                &[
+                    (&m.albedo, vk::Format::R8G8B8A8_SRGB),
+                    (&m.normal, vk::Format::R8G8B8A8_UNORM),
+                    (&m.orh, vk::Format::R8G8B8A8_UNORM),
+                ],
+            );
+            self.textures.extend(arrays);
             let mut si = vk::SamplerCreateInfo::default()
                 .mag_filter(vk::Filter::LINEAR)
                 .min_filter(vk::Filter::LINEAR)
@@ -704,7 +831,7 @@ impl Gpu {
         vs_bytes: &[u8],
         fs_bytes: &[u8],
         tess: Option<(&[u8], &[u8])>,
-        stride: u32,
+        bindings: &[vk::VertexInputBindingDescription],
         attrs: &[vk::VertexInputAttributeDescription],
         water: bool,
         wire: bool,
@@ -744,13 +871,8 @@ impl Gpu {
                         .name(c"main"),
                 );
             }
-            let bindings = [vk::VertexInputBindingDescription {
-                binding: 0,
-                stride,
-                input_rate: vk::VertexInputRate::VERTEX,
-            }];
             let vi = vk::PipelineVertexInputStateCreateInfo::default()
-                .vertex_binding_descriptions(&bindings)
+                .vertex_binding_descriptions(bindings)
                 .vertex_attribute_descriptions(attrs);
             // The shared triangle index buffer doubles as 3-point patches.
             let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(if tess.is_some() {
@@ -763,7 +885,7 @@ impl Gpu {
             let rs = vk::PipelineRasterizationStateCreateInfo::default()
                 .polygon_mode(if wire { vk::PolygonMode::LINE } else { vk::PolygonMode::FILL })
                 // Water is seen from below too; displaced micro-triangles can face away.
-                .cull_mode(if water || tess.is_some() { vk::CullModeFlags::NONE } else { vk::CullModeFlags::BACK })
+                .cull_mode(if water || tess.is_some() || bindings.len() > 1 { vk::CullModeFlags::NONE } else { vk::CullModeFlags::BACK })
                 .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
                 .line_width(1.0);
             let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
@@ -854,9 +976,9 @@ impl Gpu {
             return None;
         }
         let fi = self.frame_idx;
-        let (cmd, sem, fence, desc, indirect) = {
+        let (cmd, sem, fence, desc, indirect, tree_inst) = {
             let f = &self.frames[fi];
-            (f.cmd, f.image_available, f.fence, f.desc, f.indirect.buf)
+            (f.cmd, f.image_available, f.fence, f.desc, f.indirect.buf, f.trees.buf)
         };
         unsafe {
             let image_index = match self.swapchain_fn.acquire_next_image(self.sc.handle, u64::MAX, sem, vk::Fence::null()) {
@@ -935,15 +1057,30 @@ impl Gpu {
                 }],
             );
             d.cmd_set_scissor(cmd, 0, &[area]);
-            // The whole planet in one indirect draw, then the water in a second one.
+            // Terrain (plain + tessellated) in two indirect draws, trees (one instanced
+            // draw per species × LOD), then the water, blended last.
             let stride = std::mem::size_of::<vk::DrawIndexedIndirectCommand>() as u32;
             let bytes = std::slice::from_raw_parts(push as *const Push as *const u8, std::mem::size_of::<Push>());
             let n = draws.coarse + draws.voxel;
-            for (pipe, first, count) in [
+            for (pass, (pipe, first, count)) in [
                 (self.pipeline, 0, draws.coarse),
                 (self.pipeline_tess.unwrap_or(self.pipeline), draws.coarse, draws.voxel),
                 (self.pipeline_water, n, draws.water),
-            ] {
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if pass == 2 && !self.tree_draws.is_empty() {
+                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline_tree);
+                    d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[desc], &[]);
+                    d.cmd_bind_vertex_buffers(cmd, 0, &[self.tree_vb.buf, tree_inst], &[0, 0]);
+                    d.cmd_bind_index_buffer(cmd, self.tree_ib.buf, 0, vk::IndexType::UINT32);
+                    d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::ALL_GRAPHICS, 0, bytes);
+                    for b in &self.tree_draws {
+                        let (first_index, index_count, vertex_offset) = self.tree_meshes[b.species as usize][b.lod as usize];
+                        d.cmd_draw_indexed(cmd, index_count, b.count, first_index, vertex_offset, b.first);
+                    }
+                }
                 if count == 0 {
                     continue;
                 }
@@ -1103,6 +1240,7 @@ impl Drop for Gpu {
                 self.device.destroy_fence(f.fence, None);
                 self.destroy_buffer(&f.tiles);
                 self.destroy_buffer(&f.indirect);
+                self.destroy_buffer(&f.trees);
             }
             for &(img, mem, view) in &self.textures {
                 self.device.destroy_image_view(view, None);
@@ -1115,6 +1253,9 @@ impl Drop for Gpu {
             }
             self.destroy_buffer(&self.index_buf);
             self.destroy_buffer(&self.arena);
+            self.destroy_buffer(&self.tree_vb);
+            self.destroy_buffer(&self.tree_ib);
+            self.device.destroy_pipeline(self.pipeline_tree, None);
             self.device.destroy_pipeline(self.pipeline, None);
             self.device.destroy_pipeline(self.pipeline_water, None);
             if let Some(p) = self.pipeline_tess {

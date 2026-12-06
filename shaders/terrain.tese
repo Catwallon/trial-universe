@@ -25,6 +25,7 @@ layout(location = 5) in vec3 tUp[];
 layout(location = 6) in float tSlope[];
 layout(location = 7) in float tSkirt[];
 layout(location = 8) in float tArid[];
+layout(location = 9) in float tForest[];
 
 layout(location = 0) out vec3 vRel;
 layout(location = 1) out vec3 vNormal;
@@ -34,6 +35,7 @@ layout(location = 4) out float vAlt;
 layout(location = 5) out vec3 vUp;
 layout(location = 6) out float vSlope;
 layout(location = 8) out float vArid;
+layout(location = 9) out float vForest;
 
 #include "common.glsl"
 
@@ -78,5 +80,6 @@ void main() {
     vUp = up;
     vSlope = slope;
     vArid = arid;
+    vForest = tForest[0] * b.x + tForest[1] * b.y + tForest[2] * b.z;
     gl_Position = pc.viewProj * vec4(rel, 1.0);
 }

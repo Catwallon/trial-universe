@@ -145,6 +145,8 @@ pub struct Lod {
     pub threshold_px: f64,
     /// Sea level (m): tiles whose relief dips below it also get a water draw.
     pub sea_level: f64,
+    /// Tiles drawn this frame with their bounding spheres (for tree placement).
+    pub drawn: Vec<(TileKey, (DVec3, f64))>,
     pub frame: u64,
     pub stats: Stats,
 }
@@ -202,6 +204,7 @@ impl Lod {
             edits,
             threshold_px: 12.0,
             sea_level: 0.0,
+            drawn: Vec::new(),
             frame: 0,
             stats: Stats::default(),
         }
@@ -482,6 +485,10 @@ impl Lod {
         out_gpu.clear();
         out_slots.clear();
         out_water.clear();
+        self.drawn.clear();
+        for d in &draws {
+            self.drawn.push((d.0, self.tiles[&d.0].bounds));
+        }
         let mut finest = ROOT_LEVEL;
         for (key, r, h_min, _) in draws {
             finest = finest.min(key.level);

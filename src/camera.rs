@@ -38,6 +38,8 @@ impl Camera {
             }
             7 => (find_spot(Spot::Desert).0, 1.7, -10.0, 0.0),
             8 => (find_spot(Spot::Rocky).0, 1.7, -20.0, 0.0),
+            9 => (find_spot(Spot::Forest).0, 1.7, 5.0, 0.0),
+            0 => (find_spot(Spot::ForestEdge).0, 120.0, -25.0, 0.0),
             // Cube corner: three faces meet, shows the lattice seams.
             _ => (DVec3::ONE, 8.0, -70.0, 0.4),
         };
@@ -134,33 +136,8 @@ enum Spot {
     Shore,
     Desert,
     Rocky,
-}
-
-/// Desert field of the fragment shader (terrain.frag, `aridity`), mirrored in f32.
-fn aridity(up: DVec3) -> f32 {
-    fn hash13(p: [f32; 3]) -> f32 {
-        let f = |x: f32| x - x.floor();
-        let mut q = [f(p[0] * 0.1031), f(p[1] * 0.1031), f(p[2] * 0.1031)];
-        let d = q[0] * (q[2] + 31.32) + q[1] * (q[1] + 31.32) + q[2] * (q[0] + 31.32);
-        q = [q[0] + d, q[1] + d, q[2] + d];
-        f((q[0] + q[1]) * q[2])
-    }
-    fn vnoise(p: [f32; 3]) -> f32 {
-        let i = [p[0].floor(), p[1].floor(), p[2].floor()];
-        let s = |x: f32| x * x * (3.0 - 2.0 * x);
-        let f = [s(p[0] - i[0]), s(p[1] - i[1]), s(p[2] - i[2])];
-        let h = |a: f32, b: f32, c: f32| hash13([i[0] + a, i[1] + b, i[2] + c]);
-        let l = |a: f32, b: f32, t: f32| a + (b - a) * t;
-        l(
-            l(l(h(0., 0., 0.), h(1., 0., 0.), f[0]), l(h(0., 1., 0.), h(1., 1., 0.), f[0]), f[1]),
-            l(l(h(0., 0., 1.), h(1., 0., 1.), f[0]), l(h(0., 1., 1.), h(1., 1., 1.), f[0]), f[1]),
-            f[2],
-        )
-    }
-    let u = up.as_vec3();
-    let p = [u.x * 3.0 + 17.0, u.y * 3.0 - 4.0, u.z * 3.0 + 9.0];
-    let sc = |k: f32| [p[0] * k, p[1] * k, p[2] * k];
-    (0.5 * vnoise(p) + 0.25 * vnoise(sc(2.03)) + 0.125 * vnoise(sc(4.01))) / 0.875
+    Forest,
+    ForestEdge,
 }
 
 /// Local east / north at a direction (same frame as `preset`).
@@ -182,12 +159,14 @@ fn find_spot(kind: Spot) -> (DVec3, f64) {
         // Local slope from two nearby samples (~30 m apart).
         let e = d.cross(DVec3::Y).normalize() * (30.0 / RADIUS);
         let slope = ((t.height((d + e).normalize(), 50.0) - h) / 30.0).abs();
-        let a = aridity(d) as f64;
+        let a = crate::fields::aridity(d) as f64;
         match kind {
             Spot::Meadow if a < 0.5 && h > 40.0 => slope,
             Spot::Desert if a > 0.7 && h > 40.0 => slope,
             // Steepest landform (rock), away from deserts and coasts.
             Spot::Rocky if a < 0.6 && h > 40.0 => -slope,
+            Spot::Forest if a < 0.5 && h > 40.0 && crate::fields::forest(d) > 0.95 => slope,
+            Spot::ForestEdge if a < 0.5 && h > 40.0 => (crate::fields::forest(d) as f64 - 0.3).abs() * 10.0 + slope,
             Spot::Shore if a < 0.55 && lowest_around(d, 300.0).0 < -5.0 => (h - 3.0).abs() + slope * 100.0,
             _ => f64::MAX,
         }

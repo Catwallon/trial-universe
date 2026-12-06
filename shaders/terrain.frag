@@ -13,6 +13,7 @@ layout(location = 4) in float vAlt;
 layout(location = 5) in vec3 vUp;
 layout(location = 6) in float vSlope;
 layout(location = 8) in float vArid;
+layout(location = 9) in float vForest;
 
 layout(push_constant) uniform PC {
     mat4 viewProj;
@@ -137,6 +138,9 @@ void main() {
         rough += max(orh[m].g, ROUGH_MIN[m]) * w[m];
     }
     vec3 Nw = normalize(TBN * normalize(nts));
+    // Beyond the trees' draw distance, forests show as a dark canopy tint on grass.
+    float canopy = vForest * w[GRASS] * smoothstep(900.0, 1500.0, dist);
+    albedo = mix(albedo, vec3(0.018, 0.035, 0.016), canopy * 0.85);
 
     // --- GGX + Lambert, sun + sky.
     float ndl = max(dot(Nw, L), 0.0) * smoothstep(-0.05, 0.05, dot(N, L));
@@ -153,8 +157,10 @@ void main() {
     float G = ndv / (ndv * (1.0 - k) + k) * ndl / (ndl * (1.0 - k) + k);
     float F = 0.04 + 0.96 * pow(1.0 - max(dot(H, V), 0.0), 5.0);
     float spec = D * G * F / max(4.0 * ndv * ndl, 1e-4);
-    vec3 direct = (albedo * (1.0 - F) + spec) * SUN * ndl * shadow;
-    vec3 ambient = albedo * mix(BOUNCE, SKY, dot(Nw, up) * 0.5 + 0.5) * ao;
+    // Canopy: under forests (they grow on grass) the trees above shade the ground.
+    float under = vForest * w[GRASS] * (1.0 - smoothstep(900.0, 1500.0, dist));
+    vec3 direct = (albedo * (1.0 - F) + spec) * SUN * ndl * shadow * (1.0 - 0.75 * under);
+    vec3 ambient = albedo * mix(BOUNCE, SKY, dot(Nw, up) * 0.5 + 0.5) * ao * (1.0 - 0.45 * under);
     vec3 col = direct + ambient;
 
     // --- voxel borders (G cycles: off / voxels / voxels + 32 & 1024 blocks).

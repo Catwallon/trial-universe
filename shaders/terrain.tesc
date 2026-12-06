@@ -23,6 +23,7 @@ layout(location = 5) in vec3 vUp[];
 layout(location = 6) in float vSlope[];
 layout(location = 7) in float vSkirt[];
 layout(location = 8) in float vArid[];
+layout(location = 9) in float vForest[];
 
 layout(location = 0) out vec3 tRel[];
 layout(location = 1) out vec3 tNormal[];
@@ -33,6 +34,7 @@ layout(location = 5) out vec3 tUp[];
 layout(location = 6) out float tSlope[];
 layout(location = 7) out float tSkirt[];
 layout(location = 8) out float tArid[];
+layout(location = 9) out float tForest[];
 
 #include "common.glsl"
 
@@ -68,6 +70,7 @@ void main() {
     tSlope[gl_InvocationID] = vSlope[gl_InvocationID];
     tSkirt[gl_InvocationID] = vSkirt[gl_InvocationID];
     tArid[gl_InvocationID] = vArid[gl_InvocationID];
+    tForest[gl_InvocationID] = vForest[gl_InvocationID];
 
     if (gl_InvocationID == 0) {
         if (outside(gl_in[0].gl_Position, gl_in[1].gl_Position, gl_in[2].gl_Position)) {

@@ -1,10 +1,12 @@
 mod camera;
+mod fields;
 mod gpu;
 mod lod;
 mod materials;
 mod mesh;
 mod planet;
 mod terrain;
+mod trees;
 
 use camera::Camera;
 use glam::DVec3;
@@ -75,6 +77,9 @@ struct App {
     draws: Vec<TileGpu>,
     slots: Vec<u32>,
     water: Vec<u32>,
+    trees: Option<trees::Trees>,
+    tree_inst: Vec<trees::TreeInstance>,
+    tree_buckets: Vec<trees::Bucket>,
     lod_us: f64,
     bench_start: Instant,
 }
@@ -243,6 +248,10 @@ impl App {
             el.exit();
         }
         let n = gpu.upload(&self.draws, &self.slots, &self.water, n_coarse);
+        if let Some(t) = &mut self.trees {
+            t.update(&view, &lod.drawn, lod.sea_level, &mut self.tree_inst, &mut self.tree_buckets);
+            gpu.upload_tree_instances(&self.tree_inst, &self.tree_buckets);
+        }
 
         let target = match &self.target {
             Some(t) => {
@@ -272,7 +281,8 @@ impl App {
         // Headless-ish capture mode: wait for streaming to settle, then shoot and quit.
         let mut shot = None;
         if let Some(p) = &self.args.screenshot {
-            self.idle_frames = if lod.idle() { self.idle_frames + 1 } else { 0 };
+            let trees_ready = self.trees.as_ref().is_none_or(|t| t.stats.missing == 0);
+            self.idle_frames = if lod.idle() && trees_ready { self.idle_frames + 1 } else { 0 };
             if self.idle_frames > 5 || self.frame >= self.args.max_frames {
                 shot = Some(p.clone());
             }
@@ -283,13 +293,14 @@ impl App {
         if let Some(path) = gpu.end_frame(&push, n, shot.as_deref()) {
             let s = lod.stats;
             println!(
-                "captured {} after {} frames | alt {} | drawn {} | cached {} | finest level {}",
+                "captured {} after {} frames | alt {} | drawn {} | cached {} | finest level {} | trees {}",
                 path.display(),
                 self.frame,
                 fmt_len(self.cam.altitude()),
                 s.drawn,
                 s.cached,
-                s.finest_level
+                s.finest_level,
+                self.trees.as_ref().map_or(0, |t| t.stats.trees)
             );
             if self.args.screenshot.is_some() {
                 el.exit();
@@ -302,7 +313,7 @@ impl App {
             let s = lod.stats;
             let edits = lod.edits.read().unwrap().len();
             window.set_title(&format!(
-                "Planète voxel 1/100 · {:.0} fps · alt {} · vitesse ×{:.2} · tuiles {} affichées / {} en cache / {} en calcul · niveau min {} · coins déplacés {} · mer {:+.0} m · LOD {:.0}px · {}",
+                "Planète voxel 1/100 · {:.0} fps · alt {} · vitesse ×{:.2} · tuiles {} affichées / {} en cache / {} en calcul · niveau min {} · arbres {} · coins déplacés {} · mer {:+.0} m · LOD {:.0}px · {}",
                 self.frames_since_title as f64 / self.title_t,
                 fmt_len(self.cam.altitude()),
                 self.cam.speed_mult,
@@ -310,6 +321,7 @@ impl App {
                 s.cached,
                 s.in_flight,
                 s.finest_level,
+                self.trees.as_ref().map_or(0, |t| t.stats.trees),
                 edits,
                 lod.sea_level,
                 lod.threshold_px,
@@ -337,8 +349,16 @@ impl ApplicationHandler for App {
         } else {
             println!("materials: {} loaded in {:.2}s", mats.loaded.join(", "), t0.elapsed().as_secs_f64());
         }
-        let gpu = Gpu::new(&window, &mats);
+        let t1 = Instant::now();
+        let tree_assets = trees::load(&trees::default_dir());
+        match &tree_assets {
+            Some(a) => println!("trees: {} species loaded in {:.2}s", a.species.len(), t1.elapsed().as_secs_f64()),
+            None => eprintln!("trees: none found (run tools/convert_trees.py <pack directory>)"),
+        }
+        let gpu = Gpu::new(&window, &mats, tree_assets.as_ref());
+        self.trees = tree_assets.as_ref().map(|a| trees::Trees::new(&a.species));
         drop(mats);
+        drop(tree_assets);
         println!("GPU: {}", gpu.gpu_name);
         let lod = unsafe { Lod::new(gpu.arena.ptr as *mut mesh::Vertex, gpu::ARENA_SLOTS) };
         self.gpu = Some(gpu);
@@ -389,6 +409,8 @@ impl ApplicationHandler for App {
                     KeyCode::Digit6 => self.cam.preset(6),
                     KeyCode::Digit7 => self.cam.preset(7),
                     KeyCode::Digit8 => self.cam.preset(8),
+                    KeyCode::Digit9 => self.cam.preset(9),
+                    KeyCode::Digit0 => self.cam.preset(0),
                     KeyCode::BracketRight | KeyCode::BracketLeft => {
                         if let Some(l) = &mut self.lod {
                             let step = if self.keys.contains(&KeyCode::ShiftLeft) { 100.0 } else { 10.0 };
@@ -459,11 +481,15 @@ fn main() {
         draws: Vec::with_capacity(gpu::MAX_DRAWS),
         slots: Vec::with_capacity(gpu::MAX_DRAWS),
         water: Vec::with_capacity(gpu::MAX_DRAWS),
+        trees: None,
+        tree_inst: Vec::with_capacity(trees::MAX_INSTANCES),
+        tree_buckets: Vec::new(),
         lod_us: 0.0,
         bench_start: Instant::now(),
     };
     el.run_app(&mut app).unwrap();
     // Drop GPU before the window.
+    drop(app.trees.take());
     drop(app.lod.take());
     drop(app.gpu.take());
 }
