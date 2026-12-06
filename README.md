@@ -1,7 +1,7 @@
 # trial-universe — planète voxel 1/100
 
 Rust + Vulkan 1.3 (ash, winit). Planète de rayon 63,71 km (Terre / 100) en voxels de 25 cm,
-coins déformables (étirement max ×1,5), bordures de voxels affichées, relief procédural à
+coins déformables (étirement max ×1,5), relief procédural à
 l'échelle **réelle** de la Terre (1:1), eau, matériaux PBR photoréalistes avec transitions
 naturelles, et une **seconde planète martienne** voisine, visible en grand dans le ciel et où
 l'on peut se poser.
@@ -31,7 +31,7 @@ avec des couleurs unies ; sans les packs d'arbres ou de rochers, sans arbres ou 
 | E / Q | monter / descendre le coin visé (point rouge) |
 | flèches | glisser le coin visé dans le plan de la surface |
 | R / Retour arrière | réinitialiser le coin / tous les coins |
-| G | bordures : voxels / voxels + blocs de 32 et 1024 / aucune · `+` / `-` : seuil LOD · F12 : capture `.ppm` |
+| `+` / `-` | seuil LOD · F12 : capture `.ppm` |
 | O | ombres du soleil : oui / non |
 | V | visibilité : normale (30 km) · brumeuse (10 km) · brume (2,5 km) · très claire (80 km) |
 
@@ -342,9 +342,7 @@ normale octaédrique snorm16×2) ; les coordonnées du réseau ne sont pas stock
 `gl_VertexIndex`. Positions en f64 côté CPU, rendu relatif à la caméra (précision millimétrique à
 63 km du centre), profondeur inversée infinie en D32F (plan proche à 1 cm). Un index buffer
 partagé, **un `vkCmdDrawIndexedIndirect` pour toute la planète**, plus un pour l'eau
-(après copie de la couleur et de la profondeur du terrain). Les bordures sont tracées
-analytiquement dans le fragment shader (anticrénelage par `fwidth`, fondu quand un voxel fait
-moins de ~3 px) : voxel (noir), bloc de 32 (orange), bloc de 1024 (cyan).
+(après copie de la couleur et de la profondeur du terrain).
 
 Mesuré sur Intel Panther Lake (iGPU), fenêtre HiDPI en 2880×1620 (4,7 Mpx), caméra immobile,
 sans vsync : 65 à 76 fps sur les vues au sol, 120 en orbite. Détail du coût au sol : la

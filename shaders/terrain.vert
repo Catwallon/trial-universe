@@ -20,7 +20,7 @@ layout(push_constant) uniform PC {
     mat4 viewProj; // rotation-only view (camera at origin) * reversed-Z infinite proj
     vec4 sunDir;   // w: time (s), animates the sea
     vec4 target;   // xyz: picked corner relative to camera, w: highlight radius
-    vec4 params;   // xy: viewport size, z: grid on/off, w: sea level (m)
+    vec4 params;   // xy: viewport size, w: sea level (m)
     vec4 camPos;   // xyz: camera in planet frame, w: planet radius
 } pc;
 

@@ -62,13 +62,6 @@ float selfShadow(int m, vec2 uv, float depth, vec3 l, vec2 dx, vec2 dy) {
 }
 
 // ---------------------------------------------------------------- lighting
-float gridLines(vec2 g, vec2 fw, float widthPx) {
-    fw = max(fw, vec2(1e-7));
-    vec2 d = abs(fract(g + 0.5) - 0.5) / fw;
-    float line = 1.0 - smoothstep(widthPx * 0.5 - 0.5, widthPx * 0.5 + 0.5, min(d.x, d.y));
-    return line * (1.0 - smoothstep(0.08, 0.3, max(fw.x, fw.y)));
-}
-
 void main() {
     vec3 N = normalize(vNormal);
     vec3 up = normalize(vUp);
@@ -192,19 +185,6 @@ void main() {
 
     // --- aerial perspective: air between the camera and this point.
     if (!camUnder) col = aerial(col, pc.camPos.xyz, vRel, planet, L, ign(gl_FragCoord.xy));
-
-    // --- voxel borders (G cycles: off / voxels / voxels + 32 & 1024 blocks).
-    if (pc.params.z > 0.5) {
-        // Contrasting line: light on dark ground (grass), dark on bright (sand, snow).
-        float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
-        vec3 ink = lum < 0.25 ? vec3(0.9) : vec3(0.02);
-        col = mix(col, ink, gridLines(g, vec2(length(gx), length(gy)), 1.3) * 0.55);
-        if (pc.params.z > 1.5) {
-            vec2 g32 = g / 32.0, g1k = (g + vec2(vOriginFace.xy & 1023)) / 1024.0;
-            col = mix(col, vec3(0.95, 0.55, 0.15), gridLines(g32, fwidth(g32), 1.6) * 0.75);
-            col = mix(col, vec3(0.20, 0.75, 1.00), gridLines(g1k, fwidth(g1k), 1.8) * 0.75);
-        }
-    }
 
     // --- picked corner highlight.
     if (pc.target.w > 0.0) {

@@ -96,7 +96,6 @@ struct App {
     keys: HashSet<KeyCode>,
     grabbed: bool,
     /// Voxel borders: 0 off, 1 voxels, 2 voxels + 32/1024 blocks.
-    grid: u32,
     /// Sun shadows (O toggles).
     shadows: bool,
     /// Weather: index into `haze::CONDITIONS` (V cycles).
@@ -392,7 +391,7 @@ impl App {
             view_proj: self.cam.view_proj(w as f32 / h as f32).to_cols_array_2d(),
             sun_dir: [sun.x, sun.y, sun.z, self.start.elapsed().as_secs_f32()], // w: time (waves)
             target,
-            params: [w as f32, h as f32, self.grid as f32, self.lods[planets::EARTH].sea_level as f32],
+            params: [w as f32, h as f32, 0.0, self.lods[planets::EARTH].sea_level as f32],
             cam_pos: [self.cam.pos.x as f32, self.cam.pos.y as f32, self.cam.pos.z as f32, RADIUS as f32],
         };
         let tan_y = (self.cam.fov_y * 0.5).tan() as f32;
@@ -557,7 +556,6 @@ impl ApplicationHandler for App {
                 self.keys.insert(code);
                 match code {
                     KeyCode::Escape => self.set_grab(false),
-                    KeyCode::KeyG if !event.repeat => self.grid = (self.grid + 1) % 3,
                     KeyCode::KeyO if !event.repeat => self.shadows = !self.shadows,
                     KeyCode::KeyV if !event.repeat => self.haze = (self.haze + 1) % haze::CONDITIONS.len(),
                     KeyCode::KeyT if !event.repeat => self.sun.paused = !self.sun.paused,
@@ -654,7 +652,6 @@ fn main() {
         cam,
         keys: HashSet::new(),
         grabbed: false,
-        grid: 1,
         shadows: std::env::var_os("NO_SHADOWS").is_none(),
         haze: weather,
         sun,
