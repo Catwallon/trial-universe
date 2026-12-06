@@ -32,6 +32,8 @@ layout(location = 0) out vec4 outColor;
 #include "common.glsl"
 #include "atmosphere.glsl"
 
+#include "shadow.glsl"
+
 const vec3 SKY = vec3(0.32, 0.45, 0.68) * 0.7;
 const vec3 BOUNCE = vec3(0.16, 0.13, 0.10) * 0.6;
 
@@ -75,12 +77,17 @@ void main() {
     float forwardScatter = pow(max(dot(V, -L), 0.0), 4.0);
     vec3 trans = a.rgb * ors.b * (0.2 * back + 0.5 * forwardScatter) * vec3(0.85, 1.0, 0.7);
 
+    // Sun shadows: other trees, the relief, and the tree's own branches above. The
+    // receiver offset goes to the lit side of thin two-sided needle cards.
+    vec3 Ng = dot(N, L) < 0.0 ? -N : N;
+    float shadow = sunShadow(vRel, Ng, L, gl_FragCoord.xy);
+
     float ao = ors.r * mix(0.35, 1.0, vAO);
     // Sunlight filtered by the air, skylight fading at twilight, aerial perspective.
     vec3 sun = SUN_SPACE * sunTransmittance(pc.camPos.xyz + vRel, L);
     float daylight = smoothstep(-0.12, 0.25, dot(up, L));
     vec3 ambient = a.rgb * mix(BOUNCE, SKY, dot(Nw, up) * 0.5 + 0.5) * ao * daylight;
-    vec3 col = (a.rgb * ndl + spec + trans) * sun * mix(0.6, 1.0, ao) + ambient;
+    vec3 col = (a.rgb * ndl + spec + trans) * sun * shadow * mix(0.6, 1.0, ao) + ambient;
     float dist = length(vRel);
     if (dist > 30.0) {
         vec3 ins, tr;

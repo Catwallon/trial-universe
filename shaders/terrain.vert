@@ -34,6 +34,7 @@ layout(location = 6) out float vSlope; // landform slope (degrees)
 layout(location = 7) out float vSkirt; // 1 on skirt bottoms (crack fillers)
 layout(location = 8) out float vArid;  // desert field (varies over ~20 km: per vertex is plenty)
 layout(location = 9) out float vForest; // forest density (tints the ground where trees stop)
+layout(location = 10) out float vDisp;  // tessellation displacement along vNormal (m)
 
 #include "common.glsl"
 
@@ -86,5 +87,6 @@ void main() {
     vSkirt = local < GRID_VERTS ? 0.0 : 1.0;
     vArid = WATER ? 0.0 : aridity(up);
     vForest = WATER ? 0.0 : forest(up);
+    vDisp = 0.0;
     gl_Position = pc.viewProj * vec4(rel, 1.0);
 }

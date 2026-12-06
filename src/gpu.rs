@@ -4,6 +4,7 @@
 use crate::lod::{FRAMES_IN_FLIGHT, TileGpu};
 use crate::materials::Materials;
 use crate::mesh::{self, TILE_VERTS, Vertex};
+use crate::shadow::{CASCADES, MAP_SIZE, ShadowUbo};
 use crate::trees::{self, Bucket, TreeAssets, TreeInstance, TreeVertex};
 use ash::{Device, Entry, Instance, khr, vk};
 use std::ffi::CStr;
@@ -14,6 +15,10 @@ use winit::window::Window;
 pub const MAX_DRAWS: usize = 8192;
 pub const ARENA_SLOTS: u32 = 6144; // × 24 KB ≈ 147 MB of vertex memory
 const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
+/// Indirect buffer layout, in units of MAX_DRAWS commands: all tiles, water, then one
+/// list per shadow cascade.
+const INDIRECT_WATER: usize = 1;
+const INDIRECT_SHADOW: usize = 2;
 const FIF: usize = FRAMES_IN_FLIGHT as usize;
 
 #[repr(C)]
@@ -39,6 +44,8 @@ pub struct Draws {
     pub coarse: u32,
     pub voxel: u32,
     pub water: u32,
+    /// Tiles drawn into each shadow cascade.
+    pub shadow: [u32; CASCADES],
 }
 
 pub struct Buffer {
@@ -55,7 +62,22 @@ struct Frame {
     tiles: Buffer,
     indirect: Buffer,
     trees: Buffer,
+    shadow_ubo: Buffer,
     desc: vk::DescriptorSet,
+}
+
+/// Sun shadow map: one D32 layer per cascade, rendered then sampled every frame.
+struct ShadowMap {
+    image: vk::Image,
+    mem: vk::DeviceMemory,
+    /// One single-layer view per cascade (render targets) + the array view (sampling).
+    layers: Vec<vk::ImageView>,
+    array: vk::ImageView,
+    /// Hardware depth comparison (bilinear PCF) and raw depth (blocker search).
+    cmp_sampler: vk::Sampler,
+    raw_sampler: vk::Sampler,
+    terrain: vk::Pipeline,
+    tree: vk::Pipeline,
 }
 
 struct Swapchain {
@@ -91,6 +113,9 @@ pub struct Gpu {
     /// Voxel tiles near the camera: tessellated + displaced (None without the feature).
     pipeline_tess: Option<vk::Pipeline>,
     pipeline_tree: vk::Pipeline,
+    shadow: ShadowMap,
+    /// This frame's cascade matrices (camera-relative -> light clip); None: no shadows.
+    shadow_vp: Option<[[[f32; 4]; 4]; CASCADES]>,
     tree_vb: Buffer,
     tree_ib: Buffer,
     /// (first index, index count, vertex offset) per species × LOD.
@@ -207,13 +232,22 @@ impl Gpu {
                 tex(7),
                 tex(8),
                 tex(9),
+                // 10-11: shadow map (comparison / raw depth), 12: cascade data.
+                tex(10),
+                tex(11),
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(12)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
             ];
             let dsl = device
                 .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding), None)
                 .unwrap();
             let pool_sizes = [
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: FIF as u32 },
-                vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 9 * FIF as u32 },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 11 * FIF as u32 },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: FIF as u32 },
             ];
             let dpool = device
                 .create_descriptor_pool(
@@ -261,6 +295,17 @@ impl Gpu {
                 pipeline_sky: vk::Pipeline::null(),
                 pipeline_tess: None,
                 pipeline_tree: vk::Pipeline::null(),
+                shadow: ShadowMap {
+                    image: vk::Image::null(),
+                    mem: vk::DeviceMemory::null(),
+                    layers: vec![],
+                    array: vk::ImageView::null(),
+                    cmp_sampler: vk::Sampler::null(),
+                    raw_sampler: vk::Sampler::null(),
+                    terrain: vk::Pipeline::null(),
+                    tree: vk::Pipeline::null(),
+                },
+                shadow_vp: None,
                 tree_vb: Buffer { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut() },
                 tree_ib: Buffer { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut() },
                 tree_meshes: vec![],
@@ -375,6 +420,15 @@ impl Gpu {
                 Kind::Terrain,
                 false,
             );
+            // Shadow casters: same vertex shaders, depth only (alpha-tested needles).
+            gpu.create_shadow_map();
+            gpu.shadow.terrain = gpu.build_shadow_pipeline(vs, None, &stride, &coarse_attrs);
+            gpu.shadow.tree = gpu.build_shadow_pipeline(
+                include_bytes!(concat!(env!("OUT_DIR"), "/tree.vert.spv")),
+                Some(include_bytes!(concat!(env!("OUT_DIR"), "/tree_shadow.frag.spv"))),
+                &tree_bindings,
+                &tree_attrs,
+            );
 
             for _ in 0..FIF {
                 let pool = gpu
@@ -402,7 +456,7 @@ impl Gpu {
                     vk::BufferUsageFlags::STORAGE_BUFFER,
                 );
                 let indirect = gpu.host_buffer(
-                    (2 * MAX_DRAWS * std::mem::size_of::<vk::DrawIndexedIndirectCommand>()) as u64,
+                    ((INDIRECT_SHADOW + CASCADES) * MAX_DRAWS * std::mem::size_of::<vk::DrawIndexedIndirectCommand>()) as u64,
                     vk::BufferUsageFlags::INDIRECT_BUFFER,
                 );
                 let dsls = [dsl];
@@ -436,12 +490,37 @@ impl Gpu {
                             .image_info(info),
                     );
                 }
+                let shadow_ubo = gpu.host_buffer(std::mem::size_of::<ShadowUbo>() as u64, vk::BufferUsageFlags::UNIFORM_BUFFER);
+                let si = [gpu.shadow.cmp_sampler, gpu.shadow.raw_sampler].map(|sampler| {
+                    [vk::DescriptorImageInfo {
+                        sampler,
+                        image_view: gpu.shadow.array,
+                        image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    }]
+                });
+                for (i, info) in si.iter().enumerate() {
+                    writes.push(
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(desc)
+                            .dst_binding(10 + i as u32)
+                            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                            .image_info(info),
+                    );
+                }
+                let ub = [vk::DescriptorBufferInfo { buffer: shadow_ubo.buf, offset: 0, range: vk::WHOLE_SIZE }];
+                writes.push(
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(desc)
+                        .dst_binding(12)
+                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                        .buffer_info(&ub),
+                );
                 gpu.device.update_descriptor_sets(&writes, &[]);
                 let trees = gpu.host_buffer(
                     (trees::MAX_INSTANCES * std::mem::size_of::<TreeInstance>()) as u64,
                     vk::BufferUsageFlags::VERTEX_BUFFER,
                 );
-                gpu.frames.push(Frame { pool, cmd, image_available, fence, tiles, indirect, trees, desc });
+                gpu.frames.push(Frame { pool, cmd, image_available, fence, tiles, indirect, trees, shadow_ubo, desc });
             }
             gpu
         }
@@ -845,6 +924,139 @@ impl Gpu {
         (self.sc.extent.width, self.sc.extent.height)
     }
 
+    /// Shadow map array (D32, MAP_SIZE², one layer per cascade) and its two samplers.
+    fn create_shadow_map(&mut self) {
+        unsafe {
+            let d = &self.device;
+            let image = d
+                .create_image(
+                    &vk::ImageCreateInfo::default()
+                        .image_type(vk::ImageType::TYPE_2D)
+                        .format(DEPTH_FORMAT)
+                        .extent(vk::Extent3D { width: MAP_SIZE, height: MAP_SIZE, depth: 1 })
+                        .mip_levels(1)
+                        .array_layers(CASCADES as u32)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .tiling(vk::ImageTiling::OPTIMAL)
+                        .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED),
+                    None,
+                )
+                .unwrap();
+            let req = d.get_image_memory_requirements(image);
+            let t = find_mem(&self.mem_props, req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                .or_else(|| find_mem(&self.mem_props, req.memory_type_bits, vk::MemoryPropertyFlags::empty()))
+                .unwrap();
+            let mem = d
+                .allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(t), None)
+                .unwrap();
+            d.bind_image_memory(image, mem, 0).unwrap();
+            let view = |ty, base: u32, count: u32| {
+                d.create_image_view(
+                    &vk::ImageViewCreateInfo::default().image(image).view_type(ty).format(DEPTH_FORMAT).subresource_range(
+                        vk::ImageSubresourceRange { base_array_layer: base, layer_count: count, ..depth_range() },
+                    ),
+                    None,
+                )
+                .unwrap()
+            };
+            let layers = (0..CASCADES as u32).map(|l| view(vk::ImageViewType::TYPE_2D, l, 1)).collect();
+            let array = view(vk::ImageViewType::TYPE_2D_ARRAY, 0, CASCADES as u32);
+            let base = vk::SamplerCreateInfo::default()
+                .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_BORDER)
+                .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_BORDER)
+                .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .border_color(vk::BorderColor::FLOAT_OPAQUE_WHITE) // outside: depth 1 = lit
+                .max_lod(0.0);
+            let cmp_sampler = d
+                .create_sampler(
+                    &base
+                        .mag_filter(vk::Filter::LINEAR)
+                        .min_filter(vk::Filter::LINEAR)
+                        .compare_enable(true)
+                        .compare_op(vk::CompareOp::LESS_OR_EQUAL),
+                    None,
+                )
+                .unwrap();
+            let raw_sampler = d.create_sampler(&base.mag_filter(vk::Filter::NEAREST).min_filter(vk::Filter::NEAREST), None).unwrap();
+            self.shadow = ShadowMap { image, mem, layers, array, cmp_sampler, raw_sampler, ..self.shadow };
+        }
+    }
+
+    /// Depth-only pipeline rendering into a shadow cascade (no culling: the terrain is
+    /// a height field and foliage is two-sided; slope-scaled depth bias).
+    fn build_shadow_pipeline(
+        &self,
+        vs_bytes: &[u8],
+        fs_bytes: Option<&[u8]>,
+        bindings: &[vk::VertexInputBindingDescription],
+        attrs: &[vk::VertexInputAttributeDescription],
+    ) -> vk::Pipeline {
+        unsafe {
+            let load = |bytes: &[u8]| {
+                let code = ash::util::read_spv(&mut std::io::Cursor::new(bytes)).unwrap();
+                self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).unwrap()
+            };
+            let spec_data = 0u32.to_ne_bytes();
+            let spec_map = [vk::SpecializationMapEntry { constant_id: 0, offset: 0, size: 4 }];
+            let spec = vk::SpecializationInfo::default().map_entries(&spec_map).data(&spec_data);
+            let vs = load(vs_bytes);
+            let mut modules = vec![vs];
+            let mut stages = vec![vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(vs)
+                .name(c"main")
+                .specialization_info(&spec)];
+            if let Some(fs) = fs_bytes {
+                let fs = load(fs);
+                modules.push(fs);
+                stages.push(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fs).name(c"main"));
+            }
+            let vi = vk::PipelineVertexInputStateCreateInfo::default()
+                .vertex_binding_descriptions(bindings)
+                .vertex_attribute_descriptions(attrs);
+            let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+            let rs = vk::PipelineRasterizationStateCreateInfo::default()
+                .polygon_mode(vk::PolygonMode::FILL)
+                .cull_mode(vk::CullModeFlags::NONE)
+                .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+                .depth_bias_enable(true)
+                .depth_bias_constant_factor(0.0)
+                .depth_bias_slope_factor(1.5)
+                .line_width(1.0);
+            let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            let ds = vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(true)
+                .depth_write_enable(true)
+                .depth_compare_op(vk::CompareOp::LESS);
+            let cb = vk::PipelineColorBlendStateCreateInfo::default();
+            let dyns = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+            let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
+            let mut rendering = vk::PipelineRenderingCreateInfo::default().depth_attachment_format(DEPTH_FORMAT);
+            let ci = vk::GraphicsPipelineCreateInfo::default()
+                .stages(&stages)
+                .vertex_input_state(&vi)
+                .input_assembly_state(&ia)
+                .viewport_state(&vp)
+                .rasterization_state(&rs)
+                .multisample_state(&ms)
+                .depth_stencil_state(&ds)
+                .color_blend_state(&cb)
+                .dynamic_state(&dy)
+                .layout(self.layout)
+                .push_next(&mut rendering);
+            let pipeline = self
+                .device
+                .create_graphics_pipelines(vk::PipelineCache::null(), &[ci], None)
+                .map_err(|e| e.1)
+                .unwrap()[0];
+            for m in modules {
+                self.device.destroy_shader_module(m, None);
+            }
+            pipeline
+        }
+    }
+
     fn build_pipeline(
         &self,
         vs_bytes: &[u8],
@@ -964,10 +1176,19 @@ impl Gpu {
     }
 
     /// Per-draw records + indirect commands: coarse tiles, voxel tiles (tessellated),
-    /// then the water draws (a subset of the same tiles).
-    pub fn upload(&mut self, tiles: &[TileGpu], slots: &[u32], water: &[u32], n_coarse: usize) -> Draws {
+    /// shadow-only tiles, then the water draws and the per-cascade shadow draws (subsets
+    /// of the same tiles).
+    pub fn upload(
+        &mut self,
+        tiles: &[TileGpu],
+        slots: &[u32],
+        water: &[u32],
+        (n_coarse, n_screen): (usize, usize),
+        shadow: &[Vec<u32>; CASCADES],
+    ) -> Draws {
         let n = tiles.len().min(MAX_DRAWS);
         let n_coarse = n_coarse.min(n);
+        let n_screen = n_screen.min(n);
         let f = &self.frames[self.frame_idx];
         let cmd = |i: usize| vk::DrawIndexedIndirectCommand {
             index_count: mesh::tile_indices_len(),
@@ -977,18 +1198,35 @@ impl Gpu {
             first_instance: i as u32, // -> gl_InstanceIndex = per-draw tile record
         };
         let mut w = 0;
+        let mut sh = [0u32; CASCADES];
         unsafe {
             std::ptr::copy_nonoverlapping(tiles.as_ptr(), f.tiles.ptr as *mut TileGpu, n);
-            let cmds = std::slice::from_raw_parts_mut(f.indirect.ptr as *mut vk::DrawIndexedIndirectCommand, 2 * n);
+            let cmds = std::slice::from_raw_parts_mut(
+                f.indirect.ptr as *mut vk::DrawIndexedIndirectCommand,
+                (INDIRECT_SHADOW + CASCADES) * MAX_DRAWS,
+            );
             for i in 0..n {
                 cmds[i] = cmd(i);
             }
-            for &i in water.iter().filter(|&&i| (i as usize) < n) {
-                cmds[n + w] = cmd(i as usize);
+            for &i in water.iter().filter(|&&i| (i as usize) < n_screen) {
+                cmds[INDIRECT_WATER * MAX_DRAWS + w] = cmd(i as usize);
                 w += 1;
             }
+            for (c, list) in shadow.iter().enumerate() {
+                for &i in list.iter().filter(|&&i| (i as usize) < n) {
+                    cmds[(INDIRECT_SHADOW + c) * MAX_DRAWS + sh[c] as usize] = cmd(i as usize);
+                    sh[c] += 1;
+                }
+            }
         }
-        Draws { coarse: n_coarse as u32, voxel: (n - n_coarse) as u32, water: w as u32 }
+        Draws { coarse: n_coarse as u32, voxel: (n_screen - n_coarse) as u32, water: w as u32, shadow: sh }
+    }
+
+    /// This frame's shadow cascades (None: shadows off; the shaders then skip them).
+    pub fn upload_shadows(&mut self, ubo: &ShadowUbo) {
+        let f = &self.frames[self.frame_idx];
+        unsafe { std::ptr::copy_nonoverlapping(ubo, f.shadow_ubo.ptr as *mut ShadowUbo, 1) };
+        self.shadow_vp = (ubo.params[3] > 0.5).then_some(ubo.light_vp);
     }
 
     /// Record, submit and present. Returns the path written if a capture was taken.
@@ -1022,6 +1260,8 @@ impl Gpu {
             let d = &self.device;
             d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
                 .unwrap();
+
+            self.record_shadows(cmd, desc, indirect, tree_inst, push, &draws);
 
             let pre = [
                 vk::ImageMemoryBarrier2::default()
@@ -1086,11 +1326,10 @@ impl Gpu {
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline_sky);
             d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::ALL_GRAPHICS, 0, bytes);
             d.cmd_draw(cmd, 3, 1, 0, 0);
-            let n = draws.coarse + draws.voxel;
             for (pass, (pipe, first, count)) in [
                 (self.pipeline, 0, draws.coarse),
                 (self.pipeline_tess.unwrap_or(self.pipeline), draws.coarse, draws.voxel),
-                (self.pipeline_water, n, draws.water),
+                (self.pipeline_water, (INDIRECT_WATER * MAX_DRAWS) as u32, draws.water),
             ]
             .into_iter()
             .enumerate()
@@ -1101,7 +1340,7 @@ impl Gpu {
                     d.cmd_bind_vertex_buffers(cmd, 0, &[self.tree_vb.buf, tree_inst], &[0, 0]);
                     d.cmd_bind_index_buffer(cmd, self.tree_ib.buf, 0, vk::IndexType::UINT32);
                     d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::ALL_GRAPHICS, 0, bytes);
-                    for b in &self.tree_draws {
+                    for b in self.tree_draws.iter().filter(|b| b.screen) {
                         let (first_index, index_count, vertex_offset) = self.tree_meshes[b.species as usize][b.lod as usize];
                         d.cmd_draw_indexed(cmd, index_count, b.count, first_index, vertex_offset, b.first);
                     }
@@ -1173,6 +1412,97 @@ impl Gpu {
             }
         }
         None
+    }
+
+    /// Render the shadow cascades (terrain tiles culled per cascade, trees up to each
+    /// cascade's reach), then make the map readable by the fragment shaders.
+    unsafe fn record_shadows(
+        &self,
+        cmd: vk::CommandBuffer,
+        desc: vk::DescriptorSet,
+        indirect: vk::Buffer,
+        tree_inst: vk::Buffer,
+        push: &Push,
+        draws: &Draws,
+    ) {
+        unsafe {
+            let d = &self.device;
+            let all = vk::ImageSubresourceRange { layer_count: CASCADES as u32, ..depth_range() };
+            // Previous frames may still sample the map: wait for their fragment shaders.
+            let pre = [vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .dst_stage_mask(vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS)
+                .dst_access_mask(
+                    vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
+                )
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                .image(self.shadow.image)
+                .subresource_range(all)];
+            d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&pre));
+            let extent = vk::Extent2D { width: MAP_SIZE, height: MAP_SIZE };
+            let area = vk::Rect2D { offset: vk::Offset2D::default(), extent };
+            let stride = std::mem::size_of::<vk::DrawIndexedIndirectCommand>() as u32;
+            for c in 0..CASCADES {
+                let depth = vk::RenderingAttachmentInfo::default()
+                    .image_view(self.shadow.layers[c])
+                    .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::CLEAR)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } });
+                d.cmd_begin_rendering(cmd, &vk::RenderingInfo::default().render_area(area).layer_count(1).depth_attachment(&depth));
+                let Some(vp) = &self.shadow_vp else {
+                    d.cmd_end_rendering(cmd);
+                    continue;
+                };
+                d.cmd_set_viewport(
+                    cmd,
+                    0,
+                    &[vk::Viewport { x: 0.0, y: 0.0, width: MAP_SIZE as f32, height: MAP_SIZE as f32, min_depth: 0.0, max_depth: 1.0 }],
+                );
+                d.cmd_set_scissor(cmd, 0, &[area]);
+                let p = Push { view_proj: vp[c], ..*push };
+                let bytes = std::slice::from_raw_parts(&p as *const Push as *const u8, std::mem::size_of::<Push>());
+                let count = draws.shadow[c];
+                if count > 0 {
+                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.shadow.terrain);
+                    d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[desc], &[]);
+                    d.cmd_bind_vertex_buffers(cmd, 0, &[self.arena.buf], &[0]);
+                    d.cmd_bind_index_buffer(cmd, self.index_buf.buf, 0, vk::IndexType::UINT16);
+                    d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::ALL_GRAPHICS, 0, bytes);
+                    let base = ((INDIRECT_SHADOW + c) * MAX_DRAWS) as u64 * stride as u64;
+                    if self.mdi {
+                        d.cmd_draw_indexed_indirect(cmd, indirect, base, count, stride);
+                    } else {
+                        for i in 0..count {
+                            d.cmd_draw_indexed_indirect(cmd, indirect, base + (i * stride) as u64, 1, stride);
+                        }
+                    }
+                }
+                if self.tree_draws.iter().any(|b| b.cascade[c] > 0) {
+                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.shadow.tree);
+                    d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[desc], &[]);
+                    d.cmd_bind_vertex_buffers(cmd, 0, &[self.tree_vb.buf, tree_inst], &[0, 0]);
+                    d.cmd_bind_index_buffer(cmd, self.tree_ib.buf, 0, vk::IndexType::UINT32);
+                    d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::ALL_GRAPHICS, 0, bytes);
+                    for b in self.tree_draws.iter().filter(|b| b.cascade[c] > 0) {
+                        let (first_index, index_count, vertex_offset) = self.tree_meshes[b.species as usize][b.lod as usize];
+                        d.cmd_draw_indexed(cmd, index_count, b.cascade[c], first_index, vertex_offset, b.first);
+                    }
+                }
+                d.cmd_end_rendering(cmd);
+            }
+            let post = [vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS)
+                .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                .old_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .image(self.shadow.image)
+                .subresource_range(all)];
+            d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&post));
+        }
     }
 
     fn can_capture(&self) -> bool {
@@ -1266,7 +1596,18 @@ impl Drop for Gpu {
                 self.destroy_buffer(&f.tiles);
                 self.destroy_buffer(&f.indirect);
                 self.destroy_buffer(&f.trees);
+                self.destroy_buffer(&f.shadow_ubo);
             }
+            let s = &self.shadow;
+            for &v in s.layers.iter().chain([&s.array]) {
+                self.device.destroy_image_view(v, None);
+            }
+            self.device.destroy_image(s.image, None);
+            self.device.free_memory(s.mem, None);
+            self.device.destroy_sampler(s.cmp_sampler, None);
+            self.device.destroy_sampler(s.raw_sampler, None);
+            self.device.destroy_pipeline(s.terrain, None);
+            self.device.destroy_pipeline(s.tree, None);
             for &(img, mem, view) in &self.textures {
                 self.device.destroy_image_view(view, None);
                 self.device.destroy_image(img, None);

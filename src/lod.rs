@@ -12,6 +12,7 @@
 
 use crate::mesh::{self, BuildInfo, ROOT_LEVEL, TILE_VERTS, TileKey, Vertex};
 use crate::planet::{self, Edits, FACES, N, RADIUS, VOXEL};
+use crate::shadow::TERRAIN_SWEEP;
 use crate::terrain::terrain;
 use crossbeam_channel::{Receiver, Sender};
 use glam::DVec3;
@@ -81,6 +82,10 @@ pub struct View {
     pub tan_half_fov_y: f64,
     pub aspect: f64,
     pub viewport_h: f64,
+    /// Unit vector toward the sun.
+    pub sun: DVec3,
+    /// Shadow range (m): beyond, off-screen tiles are not kept as shadow casters.
+    pub shadow_far: f64,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -101,6 +106,17 @@ struct Ctx {
     occluder: f64,
     cam_dir: DVec3,
     proj_scale: f64,
+    sun: DVec3,
+    shadow_far: f64,
+}
+
+/// Why a tile is drawn: on screen, or only as a shadow caster (its shadow is on
+/// screen, the tile itself is not, e.g. a hill behind the camera).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Vis {
+    None,
+    Shadow,
+    Screen,
 }
 
 /// A pool of fixed-size slots with deferred (frame-fenced) recycling.
@@ -145,8 +161,9 @@ pub struct Lod {
     pub threshold_px: f64,
     /// Sea level (m): tiles whose relief dips below it also get a water draw.
     pub sea_level: f64,
-    /// Tiles drawn this frame with their bounding spheres (for tree placement).
-    pub drawn: Vec<(TileKey, (DVec3, f64))>,
+    /// Tiles drawn this frame with their bounding spheres and whether they are on
+    /// screen (else shadow casters only), in the order of the draws.
+    pub drawn: Vec<(TileKey, (DVec3, f64), bool)>,
     pub frame: u64,
     pub stats: Stats,
 }
@@ -251,10 +268,18 @@ impl Lod {
         self.tiles.get_mut(&key).unwrap()
     }
 
-    fn visible(ctx: &Ctx, (c, r): (DVec3, f64)) -> bool {
+    fn visible(ctx: &Ctx, (c, r): (DVec3, f64)) -> Vis {
         let v = c - ctx.pos;
-        if ctx.planes.iter().any(|p| p.dot(v) < -r) {
-            return false;
+        let mut vis = Vis::Screen;
+        for p in &ctx.planes {
+            let d = p.dot(v);
+            if d < -r {
+                // Its shadow, the tile swept away from the sun, may still be on screen.
+                if d + (-TERRAIN_SWEEP * p.dot(ctx.sun)).max(0.0) < -r || v.length() - r > ctx.shadow_far + TERRAIN_SWEEP {
+                    return Vis::None;
+                }
+                vis = Vis::Shadow;
+            }
         }
         if let Some(theta_h) = ctx.horizon {
             // Occluder: sphere at the lowest possible relief. The tile can peek over
@@ -265,10 +290,10 @@ impl Lod {
             let alpha = (r / cl).min(1.0).asin();
             let theta_c = (c.dot(ctx.cam_dir) / cl).clamp(-1.0, 1.0).acos();
             if theta_c - alpha > theta_h + theta_extra {
-                return false;
+                return Vis::None;
             }
         }
-        true
+        vis
     }
 
     fn error_px(ctx: &Ctx, key: TileKey, (c, r): (DVec3, f64)) -> f64 {
@@ -379,9 +404,10 @@ impl Lod {
             && (err > self.threshold_px || (err / key.step() as f64 > EDIT_VOXEL_PX && self.edited.contains(&key)))
     }
 
-    fn visit(&mut self, ctx: &Ctx, key: TileKey, out: &mut Vec<(TileKey, Ready, f64, bool)>) {
+    fn visit(&mut self, ctx: &Ctx, key: TileKey, out: &mut Vec<(TileKey, Ready, f64, bool, bool)>) {
         let b = self.entry(key).bounds;
-        if !Self::visible(ctx, b) {
+        let vis = Self::visible(ctx, b);
+        if vis == Vis::None {
             return;
         }
         let err = Self::error_px(ctx, key, b);
@@ -392,7 +418,7 @@ impl Lod {
             let mut all = true;
             for k in key.children() {
                 let kb = self.entry(k).bounds;
-                if !Self::visible(ctx, kb) {
+                if Self::visible(ctx, kb) == Vis::None {
                     continue;
                 }
                 let kerr = Self::error_px(ctx, k, kb);
@@ -409,8 +435,9 @@ impl Lod {
         }
         if ready {
             let e = &self.tiles[&key];
-            let near = key.level == 0 && (e.bounds.0 - ctx.pos).length() - e.bounds.1 < DISPLACE_RANGE;
-            out.push((key, e.ready.unwrap(), e.h.0, near));
+            let screen = vis == Vis::Screen;
+            let near = screen && key.level == 0 && (e.bounds.0 - ctx.pos).length() - e.bounds.1 < DISPLACE_RANGE;
+            out.push((key, e.ready.unwrap(), e.h.0, near, screen));
         }
     }
 
@@ -444,10 +471,11 @@ impl Lod {
     }
 
     /// Select, request and emit the tiles to draw this frame (plain tiles first, then
-    /// the voxel tiles near enough to be tessellated and displaced), plus the subset
-    /// (indices into `out_gpu`) that reaches below sea level and needs a water draw.
-    /// Returns the number of plain draws.
-    pub fn update(&mut self, v: &View, out_gpu: &mut Vec<TileGpu>, out_slots: &mut Vec<u32>, out_water: &mut Vec<u32>) -> usize {
+    /// the voxel tiles near enough to be tessellated and displaced, then the tiles
+    /// that are only shadow casters), plus the subset (indices into `out_gpu`) that
+    /// reaches below sea level and needs a water draw.
+    /// Returns the number of plain on-screen draws and of all on-screen draws.
+    pub fn update(&mut self, v: &View, out_gpu: &mut Vec<TileGpu>, out_slots: &mut Vec<u32>, out_water: &mut Vec<u32>) -> (usize, usize) {
         self.frame += 1;
         self.collect_done();
         self.pool.recycle(self.frame);
@@ -472,6 +500,8 @@ impl Lod {
             occluder,
             cam_dir: v.pos / cam_dist,
             proj_scale: v.viewport_h * 0.5 / v.tan_half_fov_y,
+            sun: v.sun,
+            shadow_far: v.shadow_far,
         };
 
         let mut draws = Vec::with_capacity(1024);
@@ -480,19 +510,20 @@ impl Lod {
         }
         self.dispatch();
 
-        draws.sort_unstable_by_key(|d| d.3);
-        let n_coarse = draws.iter().filter(|d| !d.3).count();
+        draws.sort_unstable_by_key(|d| (!d.4, d.3));
+        let n_coarse = draws.iter().filter(|d| d.4 && !d.3).count();
+        let n_screen = draws.iter().filter(|d| d.4).count();
         out_gpu.clear();
         out_slots.clear();
         out_water.clear();
         self.drawn.clear();
         for d in &draws {
-            self.drawn.push((d.0, self.tiles[&d.0].bounds));
+            self.drawn.push((d.0, self.tiles[&d.0].bounds, d.4));
         }
         let mut finest = ROOT_LEVEL;
-        for (key, r, h_min, _) in draws {
+        for (key, r, h_min, _, screen) in draws {
             finest = finest.min(key.level);
-            if h_min < self.sea_level {
+            if screen && h_min < self.sea_level {
                 out_water.push(out_gpu.len() as u32);
             }
             let c_len = r.center.length();
@@ -522,7 +553,7 @@ impl Lod {
             }
             eprintln!("levels: {:?}", &h[..=ROOT_LEVEL as usize]);
         }
-        n_coarse
+        (n_coarse, n_screen)
     }
 
     pub fn idle(&self) -> bool {

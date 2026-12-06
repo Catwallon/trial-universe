@@ -22,6 +22,7 @@ layout(location = 0) out vec4 outColor;
 #define ATM_R pc.camPos.w
 #include "common.glsl"
 #include "atmosphere.glsl"
+#include "shadow.glsl"
 
 void main() {
     float depth = pc.params.w - vAlt; // water column above the ground (m)
@@ -40,7 +41,10 @@ void main() {
     float dist = length(vRel);
     vec3 sunT = sunTransmittance(world, l);
     float daylight = smoothstep(-0.12, 0.25, dot(normalize(world), l));
-    vec3 col = mix(shallow, deep, d) * (0.35 * daylight + 0.65 * max(dot(n, l), 0.0) * sunT * 1.2);
+    // Shadows of the relief and trees on the water (light scattered in the water and
+    // the sun glint both need direct sun).
+    float s = sunShadow(vRel, n, l, gl_FragCoord.xy);
+    vec3 col = mix(shallow, deep, d) * (0.35 * daylight + 0.65 * max(dot(n, l), 0.0) * sunT * 1.2 * s);
 
     // Reflection of the real sky (Schlick Fresnel) + sun glint.
     float jitter = ign(gl_FragCoord.xy);
@@ -49,7 +53,7 @@ void main() {
     vec3 sky = skyRadiance(world + normalize(world) * 0.5, r, l, 8, jitter);
     col = mix(col, sky, f);
     vec3 h = normalize(l + v);
-    col += SUN_SPACE * sunT * pow(max(dot(n, h), 0.0), 400.0) * 1.3;
+    col += SUN_SPACE * sunT * pow(max(dot(n, h), 0.0), 400.0) * 1.3 * s;
 
     // Aerial perspective.
     if (dist > 30.0) {

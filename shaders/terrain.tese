@@ -36,6 +36,7 @@ layout(location = 5) out vec3 vUp;
 layout(location = 6) out float vSlope;
 layout(location = 8) out float vArid;
 layout(location = 9) out float vForest;
+layout(location = 10) out float vDisp; // displacement along vNormal: shadows use the undisplaced surface
 
 #include "common.glsl"
 
@@ -54,6 +55,7 @@ void main() {
     // Skirt bottoms stay put (their top edge follows the displaced surface).
     float skirt = tSkirt[0] * b.x + tSkirt[1] * b.y + tSkirt[2] * b.z;
     float fade = (1.0 - smoothstep(6.0, 12.0, dist)) * (1.0 - skirt);
+    vDisp = 0.0;
     if (fade > 0.0) {
         vec4 t = vec4(alt - pc.params.w, slope, abs(dot(up, POLE)), arid);
         vec4 w = materialWeights(t, boundaryNoise(pc.camPos.xyz + rel));
@@ -69,6 +71,7 @@ void main() {
         w = heightBlend(w, hm);
         float h = dot(w, (hm - 0.5) * vec4(DISP[0], DISP[1], DISP[2], DISP[3]));
         rel += n * h * fade;
+        vDisp = h * fade;
         alt += h * fade;
     }
 

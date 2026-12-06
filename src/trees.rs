@@ -9,8 +9,11 @@
 //! - Cells are generated on background threads and cached; the visible set comes from
 //!   the terrain tiles the LOD drew this frame (already frustum / horizon culled).
 //! - Each tree picks its LOD (3 meshes, then a billboard) from its distance scaled by
-//!   its size, and lands in one instance bucket per (species, LOD): one instanced draw
-//!   per bucket.
+//!   its size, and lands in one instance bucket per (species, LOD, on screen or
+//!   shadow caster only): one instanced draw per bucket. Off-screen trees are kept
+//!   when their shadow can be on screen (a tree behind the camera, sun behind too).
+//! - Within a bucket, instances are ordered by the first shadow cascade they can
+//!   reach: cascade i draws a prefix of each bucket.
 
 use crate::lod::View;
 use crate::mesh::{self, TileKey};
@@ -19,7 +22,8 @@ use crate::terrain::terrain;
 use crate::{fields, mesh::oct_encode};
 use crossbeam_channel::{Receiver, Sender};
 use glam::{DQuat, DVec3, Vec3};
-use rustc_hash::{FxHashMap, FxHashSet};
+use crate::shadow::{CASCADES, TREE_SWEEP};
+use rustc_hash::FxHashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -310,6 +314,10 @@ pub struct Bucket {
     pub lod: u8,
     pub first: u32,
     pub count: u32,
+    /// On screen (else only drawn into the shadow maps).
+    pub screen: bool,
+    /// Number of leading instances drawn into each shadow cascade.
+    pub cascade: [u32; CASCADES],
 }
 
 #[derive(Default, Clone, Copy)]
@@ -328,7 +336,8 @@ pub struct Trees {
     in_flight: usize,
     sea: f64,
     frame: u64,
-    lists: Vec<Vec<TreeInstance>>,
+    /// Per (species, LOD, shadow only): (first cascade reached, instance).
+    lists: Vec<Vec<(u8, TreeInstance)>>,
     pub stats: Stats,
 }
 
@@ -383,13 +392,14 @@ impl Trees {
             in_flight: 0,
             sea: f64::NAN,
             frame: 0,
-            lists: vec![Vec::new(); species.len() * LODS],
+            lists: vec![Vec::new(); species.len() * LODS * 2],
             stats: Stats::default(),
         }
     }
 
-    /// Visible 32 m cells from the terrain tiles drawn this frame.
-    fn visible_cells(v: &View, tiles: &[(TileKey, (DVec3, f64))]) -> Vec<(TileKey, f64)> {
+    /// Visible 32 m cells from the terrain tiles drawn this frame, with their distance
+    /// and whether they are on screen (else their trees only cast shadows on screen).
+    fn visible_cells(v: &View, tiles: &[(TileKey, (DVec3, f64), bool)]) -> Vec<(TileKey, f64, bool)> {
         let half_y = v.tan_half_fov_y.atan();
         let half_x = (v.tan_half_fov_y * v.aspect).atan();
         let planes = [
@@ -400,18 +410,33 @@ impl Trees {
         ];
         let span = (mesh::TILE_Q << CELL_LEVEL) as f64;
         let cell_r = span * VOXEL * 0.75 + 35.0; // cell half-diagonal + tallest tree
-        let mut seen = FxHashSet::default();
-        let mut out = Vec::new();
+        let mut seen: FxHashMap<TileKey, usize> = FxHashMap::default();
+        let mut out: Vec<(TileKey, f64, bool)> = Vec::new();
         let mut consider = |key: TileKey, c: DVec3| {
             let d = (c - v.pos).length();
-            if d - cell_r > MAX_DIST || planes.iter().any(|p| p.dot(c - v.pos) < -cell_r) {
+            if d - cell_r > MAX_DIST {
                 return;
             }
-            if seen.insert(key) {
-                out.push((key, d));
+            let mut screen = true;
+            for p in &planes {
+                let e = p.dot(c - v.pos);
+                if e < -cell_r {
+                    // Swept away from the sun by the longest tree shadow.
+                    if e + (-TREE_SWEEP * p.dot(v.sun)).max(0.0) < -cell_r {
+                        return;
+                    }
+                    screen = false;
+                }
+            }
+            match seen.get(&key) {
+                Some(&i) => out[i].2 |= screen,
+                None => {
+                    seen.insert(key, out.len());
+                    out.push((key, d, screen));
+                }
             }
         };
-        for &(key, (c, r)) in tiles {
+        for &(key, (c, r), _) in tiles {
             if (c - v.pos).length() - r > MAX_DIST || key.level > 8 {
                 continue;
             }
@@ -439,12 +464,14 @@ impl Trees {
         out
     }
 
-    /// Fill `out` with this frame's instances grouped in `buckets`.
+    /// Fill `out` with this frame's instances grouped in `buckets`. `reach[i]`: trees
+    /// farther than this from the camera cannot shadow cascade i.
     pub fn update(
         &mut self,
         v: &View,
-        tiles: &[(TileKey, (DVec3, f64))],
+        tiles: &[(TileKey, (DVec3, f64), bool)],
         sea: f64,
+        reach: &[f64; CASCADES],
         out: &mut Vec<TreeInstance>,
         buckets: &mut Vec<Bucket>,
     ) {
@@ -472,7 +499,7 @@ impl Trees {
         let frame = self.frame;
         let mut trees = 0;
         let mut missing = 0;
-        for &(key, _) in &cells {
+        for &(key, _, screen) in &cells {
             let c = self.cells.entry(key).or_insert(Cell { trees: None, pending: false, last_used: 0 });
             c.last_used = frame;
             if c.trees.is_none() {
@@ -499,24 +526,39 @@ impl Trees {
                 } else {
                     continue;
                 };
-                trees += 1;
-                self.lists[t.species as usize * LODS + lod].push(TreeInstance {
-                    pos_scale: [rel.x as f32, rel.y as f32, rel.z as f32, t.scale],
-                    quat: t.quat,
-                });
+                let ring = reach.iter().position(|&r| d <= r).unwrap_or(CASCADES) as u8;
+                if !screen && ring as usize == CASCADES {
+                    continue;
+                }
+                trees += screen as usize;
+                let inst = TreeInstance { pos_scale: [rel.x as f32, rel.y as f32, rel.z as f32, t.scale], quat: t.quat };
+                self.lists[(t.species as usize * LODS + lod) * 2 + !screen as usize].push((ring, inst));
             }
         }
 
         out.clear();
         buckets.clear();
-        for (i, l) in self.lists.iter().enumerate() {
+        for (i, l) in self.lists.iter_mut().enumerate() {
             let room = MAX_INSTANCES - out.len();
             if l.is_empty() || room == 0 {
                 continue;
             }
+            l.sort_unstable_by_key(|e| e.0);
             let n = l.len().min(room);
-            buckets.push(Bucket { species: (i / LODS) as u8, lod: (i % LODS) as u8, first: out.len() as u32, count: n as u32 });
-            out.extend_from_slice(&l[..n]);
+            let mut cascade = [0u32; CASCADES];
+            for (c, count) in cascade.iter_mut().enumerate() {
+                *count = l[..n].partition_point(|e| e.0 as usize <= c) as u32;
+            }
+            let (sl, screen) = (i / 2, i % 2 == 0);
+            buckets.push(Bucket {
+                species: (sl / LODS) as u8,
+                lod: (sl % LODS) as u8,
+                first: out.len() as u32,
+                count: n as u32,
+                screen,
+                cascade,
+            });
+            out.extend(l[..n].iter().map(|e| e.1));
         }
 
         if frame % 60 == 0 {

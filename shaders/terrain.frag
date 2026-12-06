@@ -3,7 +3,8 @@
 // Terrain shading: PBR materials (grass, sand, rock, snow) with natural, height-blended
 // transitions decided at landscape scale (never per voxel), real-scale
 // CC0 textures (ambientCG), height-map self-shadowing up close (the relief itself is
-// real geometry, displaced by the tessellation stage), GGX lighting, ACES tone mapping.
+// real geometry, displaced by the tessellation stage), cascaded soft sun shadows from
+// the relief and the trees, GGX lighting, ACES tone mapping.
 
 layout(location = 0) in vec3 vRel;
 layout(location = 1) in vec3 vNormal;
@@ -14,6 +15,7 @@ layout(location = 5) in vec3 vUp;
 layout(location = 6) in float vSlope;
 layout(location = 8) in float vArid;
 layout(location = 9) in float vForest;
+layout(location = 10) in float vDisp;
 
 layout(push_constant) uniform PC {
     mat4 viewProj;
@@ -32,6 +34,7 @@ layout(location = 0) out vec4 outColor;
 #define ATM_R pc.camPos.w
 #include "common.glsl"
 #include "atmosphere.glsl"
+#include "shadow.glsl"
 
 // Roughness floor: vegetation and sand are never glossy, wet-looking rock is.
 const float ROUGH_MIN[4] = float[](0.75, 0.6, 0.35, 0.3);
@@ -160,9 +163,13 @@ void main() {
     vec3 world = pc.camPos.xyz + vRel;
     vec3 sun = SUN_SPACE * sunTransmittance(world, L);
     float daylight = smoothstep(-0.12, 0.25, dot(up, L));
-    // Canopy: under forests (they grow on grass) the trees above shade the ground.
+    // Sun shadows (relief, trees), looked up on the undisplaced surface: the shadow
+    // map holds the plain tiles, the finer relief is the height-map march above.
+    shadow *= sunShadow(vRel - N * vDisp, N, L, gl_FragCoord.xy);
+    // Canopy: under forests (they grow on grass) the trees above hide part of the sky
+    // (their direct shadows are in the shadow maps).
     float under = vForest * w[GRASS] * (1.0 - smoothstep(900.0, 1500.0, dist));
-    vec3 direct = (albedo * (1.0 - F) + spec) * sun * ndl * shadow * (1.0 - 0.75 * under);
+    vec3 direct = (albedo * (1.0 - F) + spec) * sun * ndl * shadow;
     vec3 ambient = albedo * mix(BOUNCE, SKY, dot(Nw, up) * 0.5 + 0.5) * ao * daylight * (1.0 - 0.45 * under);
     vec3 col = direct + ambient;
 

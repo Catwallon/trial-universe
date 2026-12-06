@@ -28,8 +28,9 @@ avec des couleurs unies ; sans le pack d'arbres, sans arbres.
 | flèches | glisser le coin visé dans le plan de la surface |
 | R / Retour arrière | réinitialiser le coin / tous les coins |
 | G | bordures : voxels / voxels + blocs de 32 et 1024 / aucune · `+` / `-` : seuil LOD · F12 : capture `.ppm` |
+| O | ombres du soleil : oui / non |
 
-Options : `--preset N`, `--screenshot fichier.ppm`, `--demo-edits`, `--bench N` (`--still` : caméra immobile). Variables : `NO_VSYNC=1` (mesure sans vsync), `TESS_WIRE=1` (fil de fer de la tessellation), `LOD_DEBUG=1`.
+Options : `--preset N`, `--screenshot fichier.ppm`, `--demo-edits`, `--bench N` (`--still` : caméra immobile). Variables : `NO_VSYNC=1` (mesure sans vsync), `NO_SHADOWS=1` (sans ombres), `TESS_WIRE=1` (fil de fer de la tessellation), `LOD_DEBUG=1`.
 
 ## Relief (`terrain.rs`)
 
@@ -127,6 +128,34 @@ aiguilles PBR (opacité, normales, rugosité, occlusion, translucidité).
   arbres ne se dégarnissent pas au loin), feuillage double face, translucidité à contre-jour,
   occlusion ambiante cuite. Sous les forêts, la canopée assombrit le sol ; au-delà de la portée
   des arbres, la forêt reste visible comme une teinte sombre du terrain.
+
+## Ombres (`shadow.rs`, `shaders/shadow.glsl`)
+
+Ombres portées du soleil par le relief et les arbres, sur le sol, les arbres (y compris leurs
+propres branches) et l'eau : 4 cascades de cartes d'ombre 2048², profondeur D32.
+
+- **Cascades** : découpe géométrique entre le sol le plus proche et la portée des ombres (4 km au
+  sol, tout le disque visible depuis l'orbite). Chaque cascade est la sphère englobante de sa
+  tranche du frustum : sa taille ne change pas quand la caméra tourne, et son centre est aligné
+  sur la grille de texels en coordonnées planète (f64) : pas de scintillement des bords. Fondu
+  enchaîné entre cascades, et vers « pas d'ombre » au bout de la portée.
+- **Pénombre réelle (PCSS)** : le soleil est un disque de 0,53°, donc un bord d'ombre s'élargit
+  de ~9,3 mm par mètre entre l'obstacle et le sol. Une recherche des bloqueurs donne la distance
+  moyenne de l'obstacle, puis un filtre PCF de cette largeur (comparaison matérielle bilinéaire,
+  disque de Vogel tourné par pixel) : ombre nette au pied d'un tronc, floue sous la canopée.
+- **Sans acné** : décalage selon la normale, biais de pente au rendu, et chaque échantillon du
+  filtre est comparé au plan du récepteur (depuis sa normale géométrique), pas à une profondeur
+  plate. Le terrain tessellé est testé sur sa surface non déplacée : le relief fin (< 25 cm)
+  garde ses ombres par marche dans la carte de hauteur.
+- **Obstacles hors écran** : un arbre ou une colline derrière la caméra peut projeter son ombre
+  dans l'image. Le culling garde donc aussi les tuiles et cellules d'arbres dont le volume,
+  balayé à l'opposé du soleil (3 km pour le relief, 60 m pour les arbres), entre dans le
+  frustum ; elles ne sont dessinées que dans les cartes d'ombre.
+- **Coût maîtrisé** : chaque cascade a sa propre liste de tuiles (sphères testées contre sa
+  boîte, un `vkCmdDrawIndexedIndirect`) ; les instances d'arbres sont triées par première
+  cascade atteinte, si bien que chaque cascade dessine un préfixe de chaque groupe d'instances.
+- Sous les forêts, la canopée n'assombrit plus le soleil « à la main » (ce sont ses vraies
+  ombres) ; elle masque toujours une partie du ciel (lumière ambiante).
 
 ## Eau
 

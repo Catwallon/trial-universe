@@ -5,6 +5,7 @@ mod lod;
 mod materials;
 mod mesh;
 mod planet;
+mod shadow;
 mod terrain;
 mod trees;
 
@@ -67,6 +68,9 @@ struct App {
     grabbed: bool,
     /// Voxel borders: 0 off, 1 voxels, 2 voxels + 32/1024 blocks.
     grid: u32,
+    /// Sun shadows (O toggles).
+    shadows: bool,
+    shadow_lists: [Vec<u32>; shadow::CASCADES],
     last: Instant,
     title_t: f64,
     frames_since_title: u32,
@@ -222,6 +226,22 @@ impl App {
             return;
         }
         gpu.begin_frame();
+        // Local sun: 40° above the horizon wherever the camera is (permanent afternoon).
+        let up = self.cam.pos.normalize();
+        let east = DVec3::Y.cross(up).try_normalize().unwrap_or(DVec3::X);
+        let north = up.cross(east);
+        let sun_d = up * 40f64.to_radians().sin() + (east * 0.6 + north * 0.8).normalize() * 40f64.to_radians().cos();
+        let sun = sun_d.as_vec3();
+        let cascades = shadow::Cascades::new(
+            &shadow::ViewParams {
+                pos: self.cam.pos,
+                fwd: self.cam.fwd(),
+                tan_half_fov_y: (self.cam.fov_y * 0.5).tan(),
+                aspect: w as f64 / h as f64,
+                altitude: self.cam.altitude(),
+            },
+            sun_d,
+        );
         let view = View {
             pos: self.cam.pos,
             fwd: self.cam.fwd(),
@@ -230,6 +250,8 @@ impl App {
             tan_half_fov_y: (self.cam.fov_y * 0.5).tan(),
             aspect: w as f64 / h as f64,
             viewport_h: h as f64,
+            sun: sun_d,
+            shadow_far: if self.shadows { cascades.far } else { -shadow::TERRAIN_SWEEP },
         };
         let t0 = Instant::now();
         let n_coarse = lod.update(&view, &mut self.draws, &mut self.slots, &mut self.water);
@@ -247,9 +269,23 @@ impl App {
             );
             el.exit();
         }
-        let n = gpu.upload(&self.draws, &self.slots, &self.water, n_coarse);
+        // Shadow casters per cascade: every drawn tile (on screen or not) whose bounding
+        // sphere reaches the cascade's box.
+        for (c, list) in self.shadow_lists.iter_mut().enumerate() {
+            list.clear();
+            if self.shadows {
+                for (i, (_, (center, r), _)) in lod.drawn.iter().enumerate() {
+                    if cascades.covers(c, *center - self.cam.pos, *r) {
+                        list.push(i as u32);
+                    }
+                }
+            }
+        }
+        let n = gpu.upload(&self.draws, &self.slots, &self.water, n_coarse, &self.shadow_lists);
+        gpu.upload_shadows(&cascades.ubo(self.shadows));
         if let Some(t) = &mut self.trees {
-            t.update(&view, &lod.drawn, lod.sea_level, &mut self.tree_inst, &mut self.tree_buckets);
+            let reach = if self.shadows { cascades.reach } else { [-1.0; shadow::CASCADES] };
+            t.update(&view, &lod.drawn, lod.sea_level, &reach, &mut self.tree_inst, &mut self.tree_buckets);
             gpu.upload_tree_instances(&self.tree_inst, &self.tree_buckets);
         }
 
@@ -263,13 +299,6 @@ impl App {
             }
             None => [0.0; 4],
         };
-        // Local sun: 40° above the horizon wherever the camera is (permanent afternoon).
-        let up = self.cam.pos.normalize();
-        let east = DVec3::Y.cross(up).try_normalize().unwrap_or(DVec3::X);
-        let north = up.cross(east);
-        let sun = (up * 40f64.to_radians().sin()
-            + (east * 0.6 + north * 0.8).normalize() * 40f64.to_radians().cos())
-        .as_vec3();
         let push = Push {
             view_proj: self.cam.view_proj(w as f32 / h as f32).to_cols_array_2d(),
             sun_dir: [sun.x, sun.y, sun.z, 0.0],
@@ -400,6 +429,7 @@ impl ApplicationHandler for App {
                 match code {
                     KeyCode::Escape => self.set_grab(false),
                     KeyCode::KeyG if !event.repeat => self.grid = (self.grid + 1) % 3,
+                    KeyCode::KeyO if !event.repeat => self.shadows = !self.shadows,
                     KeyCode::F12 if !event.repeat => self.want_shot = true,
                     KeyCode::Digit1 => self.cam.preset(1),
                     KeyCode::Digit2 => self.cam.preset(2),
@@ -471,6 +501,8 @@ fn main() {
         keys: HashSet::new(),
         grabbed: false,
         grid: 1,
+        shadows: std::env::var_os("NO_SHADOWS").is_none(),
+        shadow_lists: Default::default(),
         last: Instant::now(),
         title_t: 0.0,
         frames_since_title: 0,
