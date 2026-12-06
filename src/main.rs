@@ -5,6 +5,7 @@ mod lod;
 mod materials;
 mod mesh;
 mod planet;
+mod rocks;
 mod shadow;
 mod terrain;
 mod trees;
@@ -84,6 +85,9 @@ struct App {
     trees: Option<trees::Trees>,
     tree_inst: Vec<trees::TreeInstance>,
     tree_buckets: Vec<trees::Bucket>,
+    rocks: Option<rocks::Rocks>,
+    rock_inst: Vec<rocks::RockInstance>,
+    rock_buckets: Vec<rocks::Bucket>,
     lod_us: f64,
     bench_start: Instant,
 }
@@ -288,6 +292,10 @@ impl App {
             t.update(&view, &lod.drawn, lod.sea_level, &reach, &mut self.tree_inst, &mut self.tree_buckets);
             gpu.upload_tree_instances(&self.tree_inst, &self.tree_buckets);
         }
+        if let Some(r) = &mut self.rocks {
+            r.update(&view, &lod.drawn, lod.sea_level, &mut self.rock_inst, &mut self.rock_buckets);
+            gpu.upload_rock_instances(&self.rock_inst, &self.rock_buckets);
+        }
 
         let target = match &self.target {
             Some(t) => {
@@ -310,7 +318,8 @@ impl App {
         // Headless-ish capture mode: wait for streaming to settle, then shoot and quit.
         let mut shot = None;
         if let Some(p) = &self.args.screenshot {
-            let trees_ready = self.trees.as_ref().is_none_or(|t| t.stats.missing == 0);
+            let trees_ready = self.trees.as_ref().is_none_or(|t| t.stats.missing == 0)
+                && self.rocks.as_ref().is_none_or(|r| r.stats.missing == 0);
             self.idle_frames = if lod.idle() && trees_ready { self.idle_frames + 1 } else { 0 };
             if self.idle_frames > 5 || self.frame >= self.args.max_frames {
                 shot = Some(p.clone());
@@ -342,7 +351,7 @@ impl App {
             let s = lod.stats;
             let edits = lod.edits.read().unwrap().len();
             window.set_title(&format!(
-                "Planète voxel 1/100 · {:.0} fps · alt {} · vitesse ×{:.2} · tuiles {} affichées / {} en cache / {} en calcul · niveau min {} · arbres {} · coins déplacés {} · mer {:+.0} m · LOD {:.0}px · {}",
+                "Planète voxel 1/100 · {:.0} fps · alt {} · vitesse ×{:.2} · tuiles {} affichées / {} en cache / {} en calcul · niveau min {} · arbres {} · rochers {} · coins déplacés {} · mer {:+.0} m · LOD {:.0}px · {}",
                 self.frames_since_title as f64 / self.title_t,
                 fmt_len(self.cam.altitude()),
                 self.cam.speed_mult,
@@ -351,6 +360,7 @@ impl App {
                 s.in_flight,
                 s.finest_level,
                 self.trees.as_ref().map_or(0, |t| t.stats.trees),
+                self.rocks.as_ref().map_or(0, |r| r.stats.rocks),
                 edits,
                 lod.sea_level,
                 lod.threshold_px,
@@ -384,7 +394,15 @@ impl ApplicationHandler for App {
             Some(a) => println!("trees: {} species loaded in {:.2}s", a.species.len(), t1.elapsed().as_secs_f64()),
             None => eprintln!("trees: none found (run tools/convert_trees.py <pack directory>)"),
         }
-        let gpu = Gpu::new(&window, &mats, tree_assets.as_ref());
+        let t2 = Instant::now();
+        let rock_assets = rocks::load(&rocks::default_dir());
+        match &rock_assets {
+            Some(_) => println!("rocks: loaded in {:.2}s", t2.elapsed().as_secs_f64()),
+            None => eprintln!("rocks: none found (run tools/convert_rocks.py <pack directory>)"),
+        }
+        let gpu = Gpu::new(&window, &mats, tree_assets.as_ref(), rock_assets.as_ref());
+        self.rocks = rock_assets.is_some().then(rocks::Rocks::new);
+        drop(rock_assets);
         self.trees = tree_assets.as_ref().map(|a| trees::Trees::new(&a.species));
         drop(mats);
         drop(tree_assets);
@@ -516,12 +534,16 @@ fn main() {
         trees: None,
         tree_inst: Vec::with_capacity(trees::MAX_INSTANCES),
         tree_buckets: Vec::new(),
+        rocks: None,
+        rock_inst: Vec::with_capacity(rocks::MAX_INSTANCES),
+        rock_buckets: Vec::new(),
         lod_us: 0.0,
         bench_start: Instant::now(),
     };
     el.run_app(&mut app).unwrap();
     // Drop GPU before the window.
     drop(app.trees.take());
+    drop(app.rocks.take());
     drop(app.lod.take());
     drop(app.gpu.take());
 }

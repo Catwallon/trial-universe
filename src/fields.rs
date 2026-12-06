@@ -55,6 +55,12 @@ pub fn forest(up: DVec3) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Rock clustering in [0, 1]: boulder fields of ~100 m with ~40 m detail (CPU only).
+pub fn rock_clusters(up: DVec3) -> f32 {
+    let u = up.as_vec3();
+    fbm([u.x * 600.0 + 5.3, u.y * 600.0 - 1.9, u.z * 600.0 + 8.1], &[(1.0, 0.65), (2.5, 0.35)])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -397,9 +397,20 @@ impl Trees {
         }
     }
 
-    /// Visible 32 m cells from the terrain tiles drawn this frame, with their distance
-    /// and whether they are on screen (else their trees only cast shadows on screen).
-    fn visible_cells(v: &View, tiles: &[(TileKey, (DVec3, f64), bool)]) -> Vec<(TileKey, f64, bool)> {
+}
+
+/// Visible 32 m cells from the terrain tiles drawn this frame, with their distance and
+/// whether they are on screen (else their props only cast shadows on screen). Shared by
+/// trees and rocks: `max_dist`, `pad` (m, added to the cell radius: tallest prop) and
+/// `sweep` (m, longest shadow cast away from the sun).
+pub fn visible_cells(
+    v: &View,
+    tiles: &[(TileKey, (DVec3, f64), bool)],
+    max_dist: f64,
+    pad: f64,
+    sweep: f64,
+) -> Vec<(TileKey, f64, bool)> {
+    {
         let half_y = v.tan_half_fov_y.atan();
         let half_x = (v.tan_half_fov_y * v.aspect).atan();
         let planes = [
@@ -409,12 +420,12 @@ impl Trees {
             -v.up * half_y.cos() + v.fwd * half_y.sin(),
         ];
         let span = (mesh::TILE_Q << CELL_LEVEL) as f64;
-        let cell_r = span * VOXEL * 0.75 + 35.0; // cell half-diagonal + tallest tree
+        let cell_r = span * VOXEL * 0.75 + pad; // cell half-diagonal + tallest prop
         let mut seen: FxHashMap<TileKey, usize> = FxHashMap::default();
         let mut out: Vec<(TileKey, f64, bool)> = Vec::new();
         let mut consider = |key: TileKey, c: DVec3| {
             let d = (c - v.pos).length();
-            if d - cell_r > MAX_DIST {
+            if d - cell_r > max_dist {
                 return;
             }
             let mut screen = true;
@@ -422,7 +433,7 @@ impl Trees {
                 let e = p.dot(c - v.pos);
                 if e < -cell_r {
                     // Swept away from the sun by the longest tree shadow.
-                    if e + (-TREE_SWEEP * p.dot(v.sun)).max(0.0) < -cell_r {
+                    if e + (-sweep * p.dot(v.sun)).max(0.0) < -cell_r {
                         return;
                     }
                     screen = false;
@@ -437,7 +448,7 @@ impl Trees {
             }
         };
         for &(key, (c, r), _) in tiles {
-            if (c - v.pos).length() - r > MAX_DIST || key.level > 8 {
+            if (c - v.pos).length() - r > max_dist || key.level > 8 {
                 continue;
             }
             let radius = c.length();
@@ -463,7 +474,9 @@ impl Trees {
         }
         out
     }
+}
 
+impl Trees {
     /// Fill `out` with this frame's instances grouped in `buckets`. `reach[i]`: trees
     /// farther than this from the camera cannot shadow cascade i.
     pub fn update(
@@ -491,7 +504,7 @@ impl Trees {
             }
         }
 
-        let mut cells = Self::visible_cells(v, tiles);
+        let mut cells = visible_cells(v, tiles, MAX_DIST, 35.0, TREE_SWEEP);
         cells.sort_unstable_by(|a, b| a.1.total_cmp(&b.1)); // nearest first
         for l in &mut self.lists {
             l.clear();

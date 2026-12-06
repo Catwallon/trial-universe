@@ -5,6 +5,7 @@ use crate::lod::{FRAMES_IN_FLIGHT, TileGpu};
 use crate::materials::Materials;
 use crate::mesh::{self, TILE_VERTS, Vertex};
 use crate::shadow::{CASCADES, MAP_SIZE, ShadowUbo};
+use crate::rocks::{self, RockAssets, RockInstance, RockVertex};
 use crate::trees::{self, Bucket, TreeAssets, TreeInstance, TreeVertex};
 use ash::{Device, Entry, Instance, khr, vk};
 use std::ffi::CStr;
@@ -63,6 +64,7 @@ struct Frame {
     indirect: Buffer,
     trees: Buffer,
     shadow_ubo: Buffer,
+    rocks: Buffer,
     desc: vk::DescriptorSet,
 }
 
@@ -121,6 +123,11 @@ pub struct Gpu {
     /// (first index, index count, vertex offset) per species × LOD.
     tree_meshes: Vec<[(u32, u32, i32); trees::LODS]>,
     tree_draws: Vec<Bucket>,
+    pipeline_rock: vk::Pipeline,
+    rock_vb: Buffer,
+    rock_ib: Buffer,
+    rock_lods: [(u32, u32, i32); rocks::LODS],
+    rock_draws: Vec<rocks::Bucket>,
     frames: Vec<Frame>,
     index_buf: Buffer,
     pub arena: Buffer,
@@ -142,7 +149,12 @@ fn find_mem(props: &vk::PhysicalDeviceMemoryProperties, bits: u32, flags: vk::Me
 }
 
 impl Gpu {
-    pub fn new(window: &Window, materials: &Materials, tree_assets: Option<&TreeAssets>) -> Self {
+    pub fn new(
+        window: &Window,
+        materials: &Materials,
+        tree_assets: Option<&TreeAssets>,
+        rock_assets: Option<&RockAssets>,
+    ) -> Self {
         unsafe {
             let entry = Entry::load().expect("Vulkan loader not found");
             let display = window.display_handle().unwrap().as_raw();
@@ -240,13 +252,17 @@ impl Gpu {
                     .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                     .descriptor_count(1)
                     .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                // 13-15: rock textures.
+                tex(13),
+                tex(14),
+                tex(15),
             ];
             let dsl = device
                 .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding), None)
                 .unwrap();
             let pool_sizes = [
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: FIF as u32 },
-                vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 11 * FIF as u32 },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 14 * FIF as u32 },
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: FIF as u32 },
             ];
             let dpool = device
@@ -310,6 +326,11 @@ impl Gpu {
                 tree_ib: Buffer { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut() },
                 tree_meshes: vec![],
                 tree_draws: vec![],
+                pipeline_rock: vk::Pipeline::null(),
+                rock_vb: Buffer { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut() },
+                rock_ib: Buffer { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut() },
+                rock_lods: [(0, 0, 0); rocks::LODS],
+                rock_draws: vec![],
                 frames: vec![],
                 index_buf: Buffer { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut() },
                 arena: Buffer { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut() },
@@ -390,6 +411,36 @@ impl Gpu {
             gpu.arena = gpu.host_buffer(arena_size, vk::BufferUsageFlags::VERTEX_BUFFER);
             gpu.upload_materials(materials);
             gpu.upload_trees(tree_assets);
+            gpu.upload_rocks(rock_assets);
+            let rock_bindings = [
+                vk::VertexInputBindingDescription {
+                    binding: 0,
+                    stride: std::mem::size_of::<RockVertex>() as u32,
+                    input_rate: vk::VertexInputRate::VERTEX,
+                },
+                vk::VertexInputBindingDescription {
+                    binding: 1,
+                    stride: std::mem::size_of::<RockInstance>() as u32,
+                    input_rate: vk::VertexInputRate::INSTANCE,
+                },
+            ];
+            let rock_attrs = [
+                vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R32G32B32_SFLOAT, offset: 0 },
+                vk::VertexInputAttributeDescription { location: 1, binding: 0, format: vk::Format::R16G16_SNORM, offset: 12 },
+                vk::VertexInputAttributeDescription { location: 2, binding: 0, format: vk::Format::R32G32_SFLOAT, offset: 16 },
+                vk::VertexInputAttributeDescription { location: 3, binding: 1, format: vk::Format::R32G32B32A32_SFLOAT, offset: 0 },
+                vk::VertexInputAttributeDescription { location: 4, binding: 1, format: vk::Format::R32G32B32A32_SFLOAT, offset: 16 },
+                vk::VertexInputAttributeDescription { location: 5, binding: 1, format: vk::Format::R32G32B32A32_SFLOAT, offset: 32 },
+            ];
+            gpu.pipeline_rock = gpu.build_pipeline(
+                include_bytes!(concat!(env!("OUT_DIR"), "/rock.vert.spv")),
+                include_bytes!(concat!(env!("OUT_DIR"), "/rock.frag.spv")),
+                None,
+                &rock_bindings,
+                &rock_attrs,
+                Kind::Terrain,
+                false,
+            );
             // Trees: per-vertex mesh (binding 0) + per-instance transform (binding 1).
             let tree_bindings = [
                 vk::VertexInputBindingDescription {
@@ -485,7 +536,9 @@ impl Gpu {
                     writes.push(
                         vk::WriteDescriptorSet::default()
                             .dst_set(desc)
-                            .dst_binding(1 + i as u32)
+                            // Terrain (3) and tree (6) arrays at 1-9, rock arrays at 13-15
+                            // (10-12 are the shadow maps).
+                            .dst_binding(if i < 9 { 1 + i as u32 } else { 13 + (i - 9) as u32 })
                             .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                             .image_info(info),
                     );
@@ -520,7 +573,11 @@ impl Gpu {
                     (trees::MAX_INSTANCES * std::mem::size_of::<TreeInstance>()) as u64,
                     vk::BufferUsageFlags::VERTEX_BUFFER,
                 );
-                gpu.frames.push(Frame { pool, cmd, image_available, fence, tiles, indirect, trees, shadow_ubo, desc });
+                let rocks = gpu.host_buffer(
+                    (rocks::MAX_INSTANCES * std::mem::size_of::<RockInstance>()) as u64,
+                    vk::BufferUsageFlags::VERTEX_BUFFER,
+                );
+                gpu.frames.push(Frame { pool, cmd, image_available, fence, tiles, indirect, trees, rocks, shadow_ubo, desc });
             }
             gpu
         }
@@ -702,6 +759,45 @@ impl Gpu {
                 }
             }
         }
+    }
+
+    /// Rock mesh (4 LODs) and its 3 texture maps (one-layer arrays). Without the pack,
+    /// tiny arrays keep the descriptors valid and nothing is drawn.
+    unsafe fn upload_rocks(&mut self, a: Option<&RockAssets>) {
+        unsafe {
+            let (srgb, unorm) = (vk::Format::R8G8B8A8_SRGB, vk::Format::R8G8B8A8_UNORM);
+            match a {
+                Some(a) => {
+                    let t = &a.textures;
+                    let arr = self.upload_arrays(a.tex_size, 1, &[(&t[0], srgb), (&t[1], unorm), (&t[2], unorm)]);
+                    self.textures.extend(arr);
+                    let vb = (a.vertices.len() * std::mem::size_of::<RockVertex>()) as u64;
+                    self.rock_vb = self.host_buffer(vb, vk::BufferUsageFlags::VERTEX_BUFFER);
+                    std::ptr::copy_nonoverlapping(a.vertices.as_ptr() as *const u8, self.rock_vb.ptr, vb as usize);
+                    let ib = (a.indices.len() * 4) as u64;
+                    self.rock_ib = self.host_buffer(ib, vk::BufferUsageFlags::INDEX_BUFFER);
+                    std::ptr::copy_nonoverlapping(a.indices.as_ptr() as *const u8, self.rock_ib.ptr, ib as usize);
+                    self.rock_lods = a.lods;
+                }
+                None => {
+                    let empty = vec![0u8; 4 * 4 * 4];
+                    let arr = self.upload_arrays(4, 1, &[(&empty, srgb), (&empty, unorm), (&empty, unorm)]);
+                    self.textures.extend(arr);
+                    self.rock_vb = self.host_buffer(64, vk::BufferUsageFlags::VERTEX_BUFFER);
+                    self.rock_ib = self.host_buffer(64, vk::BufferUsageFlags::INDEX_BUFFER);
+                }
+            }
+        }
+    }
+
+    /// This frame's rock instances, grouped per LOD.
+    pub fn upload_rock_instances(&mut self, inst: &[RockInstance], buckets: &[rocks::Bucket]) {
+        let n = inst.len().min(rocks::MAX_INSTANCES);
+        let f = &self.frames[self.frame_idx];
+        unsafe { std::ptr::copy_nonoverlapping(inst.as_ptr(), f.rocks.ptr as *mut RockInstance, n) };
+        self.rock_draws.clear();
+        let has_mesh = self.rock_lods.iter().any(|l| l.1 > 0);
+        self.rock_draws.extend(buckets.iter().filter(|b| has_mesh && (b.first + b.count) as usize <= n));
     }
 
     /// This frame's tree instances, grouped in per-(species, LOD) buckets.
@@ -1235,9 +1331,9 @@ impl Gpu {
             return None;
         }
         let fi = self.frame_idx;
-        let (cmd, sem, fence, desc, indirect, tree_inst) = {
+        let (cmd, sem, fence, desc, indirect, tree_inst, rock_inst) = {
             let f = &self.frames[fi];
-            (f.cmd, f.image_available, f.fence, f.desc, f.indirect.buf, f.trees.buf)
+            (f.cmd, f.image_available, f.fence, f.desc, f.indirect.buf, f.trees.buf, f.rocks.buf)
         };
         unsafe {
             let image_index = match self.swapchain_fn.acquire_next_image(self.sc.handle, u64::MAX, sem, vk::Fence::null()) {
@@ -1342,6 +1438,17 @@ impl Gpu {
                     d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::ALL_GRAPHICS, 0, bytes);
                     for b in self.tree_draws.iter().filter(|b| b.screen) {
                         let (first_index, index_count, vertex_offset) = self.tree_meshes[b.species as usize][b.lod as usize];
+                        d.cmd_draw_indexed(cmd, index_count, b.count, first_index, vertex_offset, b.first);
+                    }
+                }
+                if pass == 2 && !self.rock_draws.is_empty() {
+                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline_rock);
+                    d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[desc], &[]);
+                    d.cmd_bind_vertex_buffers(cmd, 0, &[self.rock_vb.buf, rock_inst], &[0, 0]);
+                    d.cmd_bind_index_buffer(cmd, self.rock_ib.buf, 0, vk::IndexType::UINT32);
+                    d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::ALL_GRAPHICS, 0, bytes);
+                    for b in &self.rock_draws {
+                        let (first_index, index_count, vertex_offset) = self.rock_lods[b.lod as usize];
                         d.cmd_draw_indexed(cmd, index_count, b.count, first_index, vertex_offset, b.first);
                     }
                 }
@@ -1597,6 +1704,7 @@ impl Drop for Gpu {
                 self.destroy_buffer(&f.indirect);
                 self.destroy_buffer(&f.trees);
                 self.destroy_buffer(&f.shadow_ubo);
+                self.destroy_buffer(&f.rocks);
             }
             let s = &self.shadow;
             for &v in s.layers.iter().chain([&s.array]) {
@@ -1622,6 +1730,9 @@ impl Drop for Gpu {
             self.destroy_buffer(&self.tree_vb);
             self.destroy_buffer(&self.tree_ib);
             self.device.destroy_pipeline(self.pipeline_tree, None);
+            self.destroy_buffer(&self.rock_vb);
+            self.destroy_buffer(&self.rock_ib);
+            self.device.destroy_pipeline(self.pipeline_rock, None);
             self.device.destroy_pipeline(self.pipeline, None);
             self.device.destroy_pipeline(self.pipeline_water, None);
             self.device.destroy_pipeline(self.pipeline_sky, None);

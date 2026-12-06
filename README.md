@@ -8,13 +8,14 @@ naturelles.
 ```bash
 ./tools/fetch_materials.sh          # une fois : télécharge les matériaux (~106 Mo, CC0)
 ./tools/convert_trees.py ~/Downloads/pine-trees-pack-lowpoly-game-ready-lods   # une fois : arbres
+./tools/convert_rocks.py ~/Downloads/rock-17-free-rock-pack-vol3              # une fois : rochers
 cargo run --release                 # vue orbitale
 cargo run --release -- --preset 3   # à 60 cm du sol
 cargo test --release
 ```
 
 Requiert `glslc` (shaderc) pour compiler les shaders au build. Sans les matériaux, le jeu tourne
-avec des couleurs unies ; sans le pack d'arbres, sans arbres.
+avec des couleurs unies ; sans les packs d'arbres ou de rochers, sans arbres ou rochers.
 
 ## Contrôles
 
@@ -128,6 +129,25 @@ aiguilles PBR (opacité, normales, rugosité, occlusion, translucidité).
   arbres ne se dégarnissent pas au loin), feuillage double face, translucidité à contre-jour,
   occlusion ambiante cuite. Sous les forêts, la canopée assombrit le sol ; au-delà de la portée
   des arbres, la forêt reste visible comme une teinte sombre du terrain.
+
+## Rochers (`rocks.rs`, `tools/convert_rocks.py`, `shaders/rock.*`)
+
+Pack « Rock 17 » : un seul rocher scanné (125 000 triangles, textures 4K couleur, normales,
+rugosité), sans LOD.
+
+- **LOD générés à la conversion** par regroupement de sommets (clustering) : 125 000 → 14 000
+  → 2 600 → 440 triangles. Les UV sont regroupées par îlot (la texture ne se déchire pas) mais
+  les positions par cellule seulement, donc les deux bords d'une couture restent soudés.
+- **Variété à partir d'un seul modèle** : rotation 3D aléatoire uniforme, étirement non uniforme,
+  tailles de 15 cm (galets) à 6,5 m (gros blocs), enfoui de 15 à 40 % (plus sur les pentes).
+- **Placement** (mêmes cellules de 32 m que les arbres, déterministe) : champs de blocs et
+  éboulis sur les pentes rocheuses, quelques pierres et blocs erratiques dans les prairies,
+  galets sur les plages ; rien sous la neige polaire ni dans la mer ; les blocs se regroupent
+  en amas (champ de bruit à ~100 m).
+- **LOD et distance d'affichage selon la taille à l'écran** : un bloc de 6 m reste visible de
+  loin, un galet disparaît vite.
+- Éclairés comme le reste (ombres reçues, soleil filtré par l'air, perspective aérienne). Ils
+  ne projettent pas encore d'ombre : ils ne sont pas dessinés dans les cartes d'ombre.
 
 ## Ombres (`shadow.rs`, `shaders/shadow.glsl`)
 
