@@ -1,6 +1,7 @@
 //! Vulkan 1.3 renderer: dynamic rendering + synchronization2, reversed-Z infinite
 //! depth (D32F), one multi-draw-indirect call for the whole planet per frame.
 
+use crate::clouds::{self, CloudNoise};
 use crate::lod::{FRAMES_IN_FLIGHT, TileGpu};
 use crate::materials::Materials;
 use crate::mesh::{self, TILE_VERTS, Vertex};
@@ -30,6 +31,18 @@ pub struct Push {
     pub target: [f32; 4],
     pub params: [f32; 4],
     pub cam_pos: [f32; 4], // xyz camera (planet frame, f32 is enough for colouring), w radius
+}
+
+/// Push constants of the volumetric clouds pass (see shaders/clouds.frag).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CloudPush {
+    pub right: [f32; 4],   // xyz camera right, w tan(half fov x)
+    pub up: [f32; 4],      // xyz camera up, w tan(half fov y)
+    pub fwd: [f32; 4],     // xyz camera forward, w near plane
+    pub cam_pos: [f32; 4], // xyz planet frame, w time (s)
+    pub sun: [f32; 4],     // xyz sun direction, w cloud coverage offset
+    pub params: [f32; 4],  // xy viewport, z planet radius, w sea level offset
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -152,6 +165,16 @@ pub struct Gpu {
     uncapped: bool,
     pub gpu_name: String,
     capture_buf: Option<(Buffer, u64)>,
+    // Volumetric clouds pass.
+    cloud_dsl: vk::DescriptorSetLayout,
+    cloud_dpool: vk::DescriptorPool,
+    cloud_desc: vk::DescriptorSet,
+    cloud_layout: vk::PipelineLayout,
+    pipeline_clouds: vk::Pipeline,
+    /// Cloud noise volumes: shape, detail, weather.
+    cloud_tex: Vec<(vk::Image, vk::DeviceMemory, vk::ImageView)>,
+    noise_sampler: vk::Sampler,
+    point_sampler: vk::Sampler,
 }
 
 fn find_mem(props: &vk::PhysicalDeviceMemoryProperties, bits: u32, flags: vk::MemoryPropertyFlags) -> Option<u32> {
@@ -165,6 +188,7 @@ impl Gpu {
         materials: &Materials,
         tree_assets: Option<&TreeAssets>,
         rock_assets: Option<&RockAssets>,
+        cloud_noise: &CloudNoise,
     ) -> Self {
         unsafe {
             let entry = Entry::load().expect("Vulkan loader not found");
@@ -365,6 +389,14 @@ impl Gpu {
                 uncapped: std::env::var_os("NO_VSYNC").is_some(),
                 gpu_name,
                 capture_buf: None,
+                cloud_dsl: vk::DescriptorSetLayout::null(),
+                cloud_dpool: vk::DescriptorPool::null(),
+                cloud_desc: vk::DescriptorSet::null(),
+                cloud_layout: vk::PipelineLayout::null(),
+                pipeline_clouds: vk::Pipeline::null(),
+                cloud_tex: vec![],
+                noise_sampler: vk::Sampler::null(),
+                point_sampler: vk::Sampler::null(),
             };
             let size = window.inner_size();
             gpu.create_swapchain(size.width, size.height);
@@ -507,6 +539,8 @@ impl Gpu {
                 &tree_bindings,
                 &tree_attrs,
             );
+
+            gpu.init_clouds(cloud_noise);
 
             for _ in 0..FIF {
                 let pool = gpu
@@ -989,7 +1023,11 @@ impl Gpu {
                         .array_layers(1)
                         .samples(vk::SampleCountFlags::TYPE_1)
                         .tiling(vk::ImageTiling::OPTIMAL)
-                        .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC),
+                        .usage(
+                            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                                | vk::ImageUsageFlags::TRANSFER_SRC
+                                | vk::ImageUsageFlags::SAMPLED, // read by the clouds pass
+                        ),
                     None,
                 )
                 .unwrap();
@@ -1062,6 +1100,9 @@ impl Gpu {
                 scene_depth_mem,
                 scene_depth_view,
             };
+            if self.cloud_desc != vk::DescriptorSet::null() {
+                self.write_cloud_descriptors();
+            }
         }
     }
 
@@ -1405,6 +1446,249 @@ impl Gpu {
         }
     }
 
+    /// Image in device-local memory (any memory as a fallback).
+    unsafe fn device_image_ci(&self, ci: &vk::ImageCreateInfo) -> (vk::Image, vk::DeviceMemory) {
+        unsafe {
+            let image = self.device.create_image(ci, None).unwrap();
+            let req = self.device.get_image_memory_requirements(image);
+            let t = find_mem(&self.mem_props, req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                .or_else(|| find_mem(&self.mem_props, req.memory_type_bits, vk::MemoryPropertyFlags::empty()))
+                .unwrap();
+            let mem = self
+                .device
+                .allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(t), None)
+                .unwrap();
+            self.device.bind_image_memory(image, mem, 0).unwrap();
+            (image, mem)
+        }
+    }
+
+    /// One `n³` RGBA8 volume with its full mip chain (GPU blits).
+    unsafe fn upload_volume(&self, n: u32, data: &[u8]) -> (vk::Image, vk::DeviceMemory, vk::ImageView) {
+        unsafe {
+            let d = &self.device;
+            let format = vk::Format::R8G8B8A8_UNORM;
+            let mips = 32 - n.leading_zeros();
+            let (image, mem) = self.device_image_ci(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_3D)
+                    .format(format)
+                    .extent(vk::Extent3D { width: n, height: n, depth: n })
+                    .mip_levels(mips)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED),
+            );
+            let staging = self.host_buffer(data.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC);
+            std::ptr::copy_nonoverlapping(data.as_ptr(), staging.ptr, data.len());
+            let pool = d
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default().queue_family_index(self.qfi).flags(vk::CommandPoolCreateFlags::TRANSIENT),
+                    None,
+                )
+                .unwrap();
+            let cmd = d
+                .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1))
+                .unwrap()[0];
+            d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
+                .unwrap();
+            let range = |mip: u32, count: u32| vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: mip,
+                level_count: count,
+                base_array_layer: 0,
+                layer_count: 1,
+            };
+            let barrier = |mip: u32, count: u32, old, new, ss, sa, ds, da| {
+                let b = [vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(ss)
+                    .src_access_mask(sa)
+                    .dst_stage_mask(ds)
+                    .dst_access_mask(da)
+                    .old_layout(old)
+                    .new_layout(new)
+                    .image(image)
+                    .subresource_range(range(mip, count))];
+                d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&b));
+            };
+            use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
+            let layers = |mip| vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: mip, base_array_layer: 0, layer_count: 1 };
+            barrier(0, mips, L::UNDEFINED, L::TRANSFER_DST_OPTIMAL, S::NONE, A::NONE, S::COPY, A::TRANSFER_WRITE);
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(layers(0))
+                .image_extent(vk::Extent3D { width: n, height: n, depth: n });
+            d.cmd_copy_buffer_to_image(cmd, staging.buf, image, L::TRANSFER_DST_OPTIMAL, &[region]);
+            for mip in 1..mips {
+                barrier(mip - 1, 1, L::TRANSFER_DST_OPTIMAL, L::TRANSFER_SRC_OPTIMAL, S::BLIT | S::COPY, A::TRANSFER_WRITE, S::BLIT, A::TRANSFER_READ);
+                let (s0, s1) = ((n >> (mip - 1)).max(1) as i32, (n >> mip).max(1) as i32);
+                let blit = vk::ImageBlit::default()
+                    .src_subresource(layers(mip - 1))
+                    .src_offsets([vk::Offset3D::default(), vk::Offset3D { x: s0, y: s0, z: s0 }])
+                    .dst_subresource(layers(mip))
+                    .dst_offsets([vk::Offset3D::default(), vk::Offset3D { x: s1, y: s1, z: s1 }]);
+                d.cmd_blit_image(cmd, image, L::TRANSFER_SRC_OPTIMAL, image, L::TRANSFER_DST_OPTIMAL, &[blit], vk::Filter::LINEAR);
+            }
+            barrier(mips - 1, 1, L::TRANSFER_DST_OPTIMAL, L::TRANSFER_SRC_OPTIMAL, S::BLIT | S::COPY, A::TRANSFER_WRITE, S::FRAGMENT_SHADER, A::SHADER_READ);
+            barrier(0, mips, L::TRANSFER_SRC_OPTIMAL, L::SHADER_READ_ONLY_OPTIMAL, S::BLIT, A::TRANSFER_READ, S::FRAGMENT_SHADER, A::SHADER_READ);
+            d.end_command_buffer(cmd).unwrap();
+            let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
+            d.queue_submit2(self.queue, &[vk::SubmitInfo2::default().command_buffer_infos(&cbs)], vk::Fence::null()).unwrap();
+            d.queue_wait_idle(self.queue).unwrap();
+            d.destroy_command_pool(pool, None);
+            self.destroy_buffer(&staging);
+            let view = d
+                .create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(image)
+                        .view_type(vk::ImageViewType::TYPE_3D)
+                        .format(format)
+                        .subresource_range(range(0, mips)),
+                    None,
+                )
+                .unwrap();
+            (image, mem, view)
+        }
+    }
+
+    /// Volumetric clouds pass: noise volumes, samplers, descriptors, pipeline.
+    unsafe fn init_clouds(&mut self, noise: &CloudNoise) {
+        unsafe {
+            let d = &self.device;
+            self.cloud_tex = vec![
+                self.upload_volume(clouds::SHAPE as u32, &noise.shape),
+                self.upload_volume(clouds::DETAIL as u32, &noise.detail),
+                self.upload_volume(clouds::WEATHER as u32, &noise.weather),
+            ];
+            let si = vk::SamplerCreateInfo::default()
+                .mag_filter(vk::Filter::LINEAR)
+                .min_filter(vk::Filter::LINEAR)
+                .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+                .address_mode_u(vk::SamplerAddressMode::REPEAT)
+                .address_mode_v(vk::SamplerAddressMode::REPEAT)
+                .address_mode_w(vk::SamplerAddressMode::REPEAT)
+                .max_lod(vk::LOD_CLAMP_NONE);
+            self.noise_sampler = d.create_sampler(&si, None).unwrap();
+            let si = vk::SamplerCreateInfo::default()
+                .mag_filter(vk::Filter::NEAREST)
+                .min_filter(vk::Filter::NEAREST)
+                .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
+            self.point_sampler = d.create_sampler(&si, None).unwrap();
+
+            let bindings: Vec<_> = (0..4)
+                .map(|b| {
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(b)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+                })
+                .collect();
+            self.cloud_dsl = d
+                .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None)
+                .unwrap();
+            let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 4 }];
+            self.cloud_dpool = d
+                .create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None)
+                .unwrap();
+            let dsls = [self.cloud_dsl];
+            self.cloud_desc = d
+                .allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.cloud_dpool).set_layouts(&dsls))
+                .unwrap()[0];
+            let pcr = [vk::PushConstantRange {
+                stage_flags: vk::ShaderStageFlags::FRAGMENT,
+                offset: 0,
+                size: std::mem::size_of::<CloudPush>() as u32,
+            }];
+            self.cloud_layout = d
+                .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&dsls).push_constant_ranges(&pcr), None)
+                .unwrap();
+            self.write_cloud_descriptors();
+
+            // Full-screen triangle, no vertex input, no depth, blended over the frame
+            // (premultiplied alpha: the shader also dims what is behind, for the shadows).
+            let load = |bytes: &[u8]| {
+                let code = ash::util::read_spv(&mut std::io::Cursor::new(bytes)).unwrap();
+                d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).unwrap()
+            };
+            let vs = load(include_bytes!(concat!(env!("OUT_DIR"), "/clouds.vert.spv")));
+            let fs = load(include_bytes!(concat!(env!("OUT_DIR"), "/clouds.frag.spv")));
+            let stages = [
+                vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
+                vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fs).name(c"main"),
+            ];
+            let vi = vk::PipelineVertexInputStateCreateInfo::default();
+            let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+            let rs = vk::PipelineRasterizationStateCreateInfo::default()
+                .polygon_mode(vk::PolygonMode::FILL)
+                .cull_mode(vk::CullModeFlags::NONE)
+                .line_width(1.0);
+            let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            let ds = vk::PipelineDepthStencilStateCreateInfo::default();
+            let cba = [vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(vk::ColorComponentFlags::RGBA)
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::ONE)
+                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+                .alpha_blend_op(vk::BlendOp::ADD)];
+            let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&cba);
+            let dyns = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+            let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
+            let cfmt = [self.sc.format];
+            let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&cfmt);
+            let ci = vk::GraphicsPipelineCreateInfo::default()
+                .stages(&stages)
+                .vertex_input_state(&vi)
+                .input_assembly_state(&ia)
+                .viewport_state(&vp)
+                .rasterization_state(&rs)
+                .multisample_state(&ms)
+                .depth_stencil_state(&ds)
+                .color_blend_state(&cb)
+                .dynamic_state(&dy)
+                .layout(self.cloud_layout)
+                .push_next(&mut rendering);
+            self.pipeline_clouds = d
+                .create_graphics_pipelines(vk::PipelineCache::null(), &[ci], None)
+                .map_err(|e| e.1)
+                .unwrap()[0];
+            d.destroy_shader_module(vs, None);
+            d.destroy_shader_module(fs, None);
+        }
+    }
+
+    /// Point the clouds pass at the current depth image (again after a resize).
+    unsafe fn write_cloud_descriptors(&self) {
+        unsafe {
+            let info = |sampler, view, layout| [vk::DescriptorImageInfo { sampler, image_view: view, image_layout: layout }];
+            let ro = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+            let infos = [
+                info(self.point_sampler, self.sc.depth_view, vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL),
+                info(self.noise_sampler, self.cloud_tex[0].2, ro),
+                info(self.noise_sampler, self.cloud_tex[1].2, ro),
+                info(self.noise_sampler, self.cloud_tex[2].2, ro),
+            ];
+            let writes: Vec<_> = infos
+                .iter()
+                .enumerate()
+                .map(|(b, i)| {
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.cloud_desc)
+                        .dst_binding(b as u32)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(i)
+                })
+                .collect();
+            self.device.update_descriptor_sets(&writes, &[]);
+        }
+    }
+
     /// Wait until this frame's resources are free again. Must precede `upload`.
     pub fn begin_frame(&mut self) {
         let f = &self.frames[self.frame_idx];
@@ -1466,7 +1750,7 @@ impl Gpu {
     }
 
     /// Record, submit and present. Returns the path written if a capture was taken.
-    pub fn end_frame(&mut self, push: &Push, draws: Draws, capture: Option<&Path>) -> Option<PathBuf> {
+    pub fn end_frame(&mut self, push: &Push, cloud: &CloudPush, draws: Draws, capture: Option<&Path>) -> Option<PathBuf> {
         if self.needs_resize {
             return None;
         }
@@ -1508,7 +1792,7 @@ impl Gpu {
                     .image(image)
                     .subresource_range(color_range()),
                 vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS)
+                    .src_stage_mask(vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS | vk::PipelineStageFlags2::FRAGMENT_SHADER) // + last frame's clouds pass
                     .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
                     .dst_stage_mask(
                         vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
@@ -1533,7 +1817,7 @@ impl Gpu {
                 .image_view(self.sc.depth_view)
                 .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
                 .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .store_op(vk::AttachmentStoreOp::STORE) // read by the clouds pass
                 .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 } });
             let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: self.sc.extent };
             d.cmd_begin_rendering(
@@ -1716,12 +2000,44 @@ impl Gpu {
                     .image_view(self.sc.depth_view)
                     .image_layout(L::DEPTH_ATTACHMENT_OPTIMAL)
                     .load_op(vk::AttachmentLoadOp::LOAD)
-                    .store_op(vk::AttachmentStoreOp::DONT_CARE);
+                    .store_op(vk::AttachmentStoreOp::STORE); // read by the clouds pass
                 d.cmd_begin_rendering(
                     cmd,
                     &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&color).depth_attachment(&depth),
                 );
                 draw(self.pipeline_water, (INDIRECT_WATER * MAX_DRAWS) as u32, draws.water);
+                d.cmd_end_rendering(cmd);
+            }
+
+            // Volumetric clouds over the finished frame: reads the depth (terrain, trees,
+            // rocks, water), blends the clouds and their shadows into the swapchain image.
+            {
+                let to_read = [vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS)
+                    .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                    .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+                    .old_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                    .new_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+                    .image(self.sc.depth_image)
+                    .subresource_range(depth_range())];
+                let mb = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                    .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                    .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_READ | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)];
+                d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&to_read).memory_barriers(&mb));
+                let color = [vk::RenderingAttachmentInfo::default()
+                    .image_view(self.sc.views[image_index as usize])
+                    .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::LOAD)
+                    .store_op(vk::AttachmentStoreOp::STORE)];
+                d.cmd_begin_rendering(cmd, &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&color));
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline_clouds);
+                d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.cloud_layout, 0, &[self.cloud_desc], &[]);
+                let cbytes = std::slice::from_raw_parts(cloud as *const CloudPush as *const u8, std::mem::size_of::<CloudPush>());
+                d.cmd_push_constants(cmd, self.cloud_layout, vk::ShaderStageFlags::FRAGMENT, 0, cbytes);
+                d.cmd_draw(cmd, 3, 1, 0, 0);
                 d.cmd_end_rendering(cmd);
             }
 
@@ -1998,6 +2314,17 @@ impl Drop for Gpu {
                 self.device.destroy_pipeline(p, None);
             }
 
+            self.device.destroy_pipeline(self.pipeline_clouds, None);
+            self.device.destroy_pipeline_layout(self.cloud_layout, None);
+            self.device.destroy_descriptor_pool(self.cloud_dpool, None);
+            self.device.destroy_descriptor_set_layout(self.cloud_dsl, None);
+            for &(img, mem, view) in &self.cloud_tex {
+                self.device.destroy_image_view(view, None);
+                self.device.destroy_image(img, None);
+                self.device.free_memory(mem, None);
+            }
+            self.device.destroy_sampler(self.noise_sampler, None);
+            self.device.destroy_sampler(self.point_sampler, None);
             self.device.destroy_pipeline_layout(self.layout, None);
             self.device.destroy_descriptor_pool(self.dpool, None);
             self.device.destroy_descriptor_set_layout(self.dsl, None);

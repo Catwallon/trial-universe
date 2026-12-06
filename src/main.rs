@@ -1,4 +1,5 @@
 mod camera;
+mod clouds;
 mod fields;
 mod gpu;
 mod lod;
@@ -12,7 +13,7 @@ mod trees;
 
 use camera::Camera;
 use glam::DVec3;
-use gpu::{Gpu, Push};
+use gpu::{Gpu, Push, CloudPush};
 use lod::{Lod, TileGpu, View};
 use planet::{FACES, RADIUS, VOXEL};
 use std::collections::HashSet;
@@ -35,10 +36,14 @@ struct Args {
     demo_edits: bool,
     bench: u64,
     still: bool,
+    /// Cloud coverage offset (K / L), -1 clear sky … +1 overcast.
+    clouds: f32,
+    /// Extra camera pitch after the preset (degrees, + = up).
+    pitch: f64,
 }
 
 fn parse_args() -> Args {
-    let mut a = Args { preset: 1, screenshot: None, max_frames: 600, demo_edits: false, bench: 0, still: false };
+    let mut a = Args { preset: 1, screenshot: None, max_frames: 600, demo_edits: false, bench: 0, still: false, clouds: 0.0, pitch: 0.0 };
     let mut it = std::env::args().skip(1);
     while let Some(s) = it.next() {
         match s.as_str() {
@@ -46,6 +51,8 @@ fn parse_args() -> Args {
             "--screenshot" => a.screenshot = it.next().map(PathBuf::from),
             "--bench" => a.bench = it.next().and_then(|v| v.parse().ok()).unwrap_or(600),
             "--still" => a.still = true,
+            "--clouds" => a.clouds = it.next().and_then(|v| v.parse().ok()).unwrap_or(0.0),
+            "--pitch" => a.pitch = it.next().and_then(|v| v.parse().ok()).unwrap_or(0.0),
             "--demo-edits" => a.demo_edits = true,
             "--max-frames" => a.max_frames = it.next().and_then(|v| v.parse().ok()).unwrap_or(600),
             _ => eprintln!("unknown argument: {s}"),
@@ -317,6 +324,16 @@ impl App {
             params: [w as f32, h as f32, self.grid as f32, lod.sea_level as f32],
             cam_pos: [self.cam.pos.x as f32, self.cam.pos.y as f32, self.cam.pos.z as f32, RADIUS as f32],
         };
+        let tan_y = (self.cam.fov_y * 0.5).tan() as f32;
+        let (r, u, f) = (self.cam.right().as_vec3(), self.cam.up().as_vec3(), self.cam.fwd().as_vec3());
+        let cloud = CloudPush {
+            right: [r.x, r.y, r.z, tan_y * w as f32 / h as f32],
+            up: [u.x, u.y, u.z, tan_y],
+            fwd: [f.x, f.y, f.z, camera::NEAR],
+            cam_pos: [push.cam_pos[0], push.cam_pos[1], push.cam_pos[2], push.sun_dir[3]], // w: time (wind)
+            sun: [sun.x, sun.y, sun.z, self.args.clouds],
+            params: [w as f32, h as f32, RADIUS as f32, lod.sea_level as f32],
+        };
 
         // Headless-ish capture mode: wait for streaming to settle, then shoot and quit.
         let mut shot = None;
@@ -331,7 +348,7 @@ impl App {
             self.want_shot = false;
             shot = Some(PathBuf::from(format!("shot-{}.ppm", self.frame)));
         }
-        if let Some(path) = gpu.end_frame(&push, n, shot.as_deref()) {
+        if let Some(path) = gpu.end_frame(&push, &cloud, n, shot.as_deref()) {
             let s = lod.stats;
             println!(
                 "captured {} after {} frames | alt {} | drawn {} | cached {} | finest level {} | trees {}",
@@ -403,7 +420,11 @@ impl ApplicationHandler for App {
             Some(_) => println!("rocks: loaded in {:.2}s", t2.elapsed().as_secs_f64()),
             None => eprintln!("rocks: none found (run tools/convert_rocks.py <pack directory>)"),
         }
-        let gpu = Gpu::new(&window, &mats, tree_assets.as_ref(), rock_assets.as_ref());
+        let t3 = Instant::now();
+        let cloud_noise = clouds::generate();
+        println!("clouds: noise volumes generated in {:.2}s", t3.elapsed().as_secs_f64());
+        let gpu = Gpu::new(&window, &mats, tree_assets.as_ref(), rock_assets.as_ref(), &cloud_noise);
+        drop(cloud_noise);
         self.rocks = rock_assets.is_some().then(rocks::Rocks::new);
         drop(rock_assets);
         self.trees = tree_assets.as_ref().map(|a| trees::Trees::new(&a.species));
@@ -452,6 +473,8 @@ impl ApplicationHandler for App {
                     KeyCode::KeyG if !event.repeat => self.grid = (self.grid + 1) % 3,
                     KeyCode::KeyO if !event.repeat => self.shadows = !self.shadows,
                     KeyCode::F12 if !event.repeat => self.want_shot = true,
+                    KeyCode::KeyK => self.args.clouds = (self.args.clouds - 0.05).max(-1.0),
+                    KeyCode::KeyL => self.args.clouds = (self.args.clouds + 0.05).min(1.0),
                     KeyCode::Digit1 => self.cam.preset(1),
                     KeyCode::Digit2 => self.cam.preset(2),
                     KeyCode::Digit3 => self.cam.preset(3),
@@ -511,6 +534,7 @@ fn main() {
     let args = parse_args();
     let mut cam = Camera::new();
     cam.preset(args.preset);
+    cam.look(0.0, -args.pitch.to_radians());
     let el = EventLoop::new().unwrap();
     el.set_control_flow(ControlFlow::Poll);
     let mut app = App {

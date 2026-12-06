@@ -25,13 +25,14 @@ avec des couleurs unies ; sans les packs d'arbres ou de rochers, sans arbres ou 
 | ZQSD / WASD, Espace, C | se déplacer (vitesse ∝ altitude), Maj = ×5, molette = multiplicateur |
 | 1 … 9, 0 | orbite · prairie à 1,7 m · prairie à 60 cm · au-dessus du plus haut sommet · coin du cube · rivage · désert · pente rocheuse · dans une forêt · au-dessus d'une lisière (120 m) |
 | `[` / `]` | baisser / monter le niveau de la mer (10 m, Maj = 100 m) |
+| K / L | moins / plus de nuages |
 | E / Q | monter / descendre le coin visé (point rouge) |
 | flèches | glisser le coin visé dans le plan de la surface |
 | R / Retour arrière | réinitialiser le coin / tous les coins |
 | G | bordures : voxels / voxels + blocs de 32 et 1024 / aucune · `+` / `-` : seuil LOD · F12 : capture `.ppm` |
 | O | ombres du soleil : oui / non |
 
-Options : `--preset N`, `--screenshot fichier.ppm`, `--demo-edits`, `--bench N` (`--still` : caméra immobile). Variables : `NO_VSYNC=1` (mesure sans vsync), `NO_SHADOWS=1` (sans ombres), `TESS_WIRE=1` (fil de fer de la tessellation), `LOD_DEBUG=1`.
+Options : `--preset N`, `--pitch DEG` (lever le regard après le preset), `--clouds X` (couverture nuageuse, −1 ciel clair … +1 couvert), `--screenshot fichier.ppm`, `--demo-edits`, `--bench N` (`--still` : caméra immobile). Variables : `NO_VSYNC=1` (mesure sans vsync), `NO_SHADOWS=1` (sans ombres), `TESS_WIRE=1` (fil de fer de la tessellation), `LOD_DEBUG=1`.
 
 ## Relief (`terrain.rs`)
 
@@ -234,6 +235,32 @@ vers 30–50 km ; depuis l'orbite, limbe lumineux et ombre de la planète dans l
   étoiles procédurales visibles seulement quand le ciel devant elles est sombre.
 - Terrain et eau : perspective aérienne (voile bleuté au loin), lumière du soleil filtrée
   par l'air au-dessus du point, lumière du ciel qui s'éteint au crépuscule.
+
+## Nuages volumétriques (`clouds.rs`, `shaders/clouds.frag`)
+
+Une passe plein écran, dessinée en dernier par-dessus l'image finie, lit la profondeur
+(terrain, arbres, rochers, eau) et marche le long du rayon de chaque pixel.
+
+- **Couche** de 1,5 à 5 km d'altitude, ray marching jusqu'à la profondeur de la scène (les
+  sommets percent les nuages) : jusqu'à 400 pas, de 12 m près de la caméra à 400 m au loin,
+  grands pas dans l'air clair puis retour en arrière au bord d'un nuage.
+- **Forme** : bruit Perlin-Worley 128³ (cellules de ~2 km), découpé par un champ météo 3D
+  (couverture, type de nuage : stratus plats → cumulus bourgeonnants) et un profil vertical
+  par type (bases plates, sommets arrondis) ; bords érodés par du Worley 64³ (bases
+  effilochées, sommets en chou-fleur), plus une octave fine à moins de 6 km. Le champ météo
+  est lu en 3D sur la sphère (pas de carte 2D à replier), deux fois, à deux échelles
+  tournées, pour casser la répétition.
+- **Éclairage** : marche vers le soleil (auto-ombrage sur ~4 km), phase Henyey-Greenstein à
+  deux lobes (liseré argenté à contre-jour), diffusion multiple approchée par octaves
+  (Wrenninge), lumière du ciel au-dessus et rebond du sol en dessous, occultée dans les
+  parties denses ; intégration conservant l'énergie (Hillaire). Couleur du soleil, lumière
+  du ciel et voile atmosphérique devant les nuages viennent de `atmosphere.glsl`.
+- **Composition** : les nuages sont tone mappés seuls puis posés par « over » prémultiplié ;
+  le facteur de destination du mélange assombrit aussi le sol sous leur **ombre** (~80 % de
+  la lumière du terrain, ~40 % sur l'eau qui reflète surtout le ciel, atténuée avec le voile).
+- Le vent (11 m/s) déplace les nuages, les sommets penchent sous le vent, le détail évolue.
+- Les trois volumes de bruit (périodiques) sont générés au démarrage sur tous les cœurs
+  (< 1 s) avec leurs mipmaps (blits GPU), choisis selon l'empreinte de chaque échantillon.
 
 ## Architecture
 
