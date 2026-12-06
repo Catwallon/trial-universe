@@ -93,6 +93,14 @@ struct Swapchain {
     depth_image: vk::Image,
     depth_mem: vk::DeviceMemory,
     depth_view: vk::ImageView,
+    /// Copies of the terrain colour and depth, read by the water (refraction,
+    /// reflections) while it writes its own depth over the original.
+    scene_image: vk::Image,
+    scene_mem: vk::DeviceMemory,
+    scene_view: vk::ImageView,
+    scene_depth: vk::Image,
+    scene_depth_mem: vk::DeviceMemory,
+    scene_depth_view: vk::ImageView,
 }
 
 pub struct Gpu {
@@ -136,6 +144,8 @@ pub struct Gpu {
     anisotropy: Option<f32>,
     textures: Vec<(vk::Image, vk::DeviceMemory, vk::ImageView)>,
     sampler: vk::Sampler,
+    /// Clamped, unfiltered-mip sampler for the scene colour / depth copies.
+    scene_sampler: vk::Sampler,
     frame_idx: usize,
     pub needs_resize: bool,
     /// No vsync (benchmarks): IMMEDIATE / MAILBOX presentation when available.
@@ -222,7 +232,7 @@ impl Gpu {
             let mem_props = instance.get_physical_device_memory_properties(pdev);
 
             // Descriptors / pipeline layout.
-            // 0: per-draw tile records; 1-3: material arrays (albedo, normal, AO/rough/height).
+            // 0: per-draw tile records; 1-3: material arrays (albedo, normal, AO/rough/height);
             let tex = |b: u32| {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(b)
@@ -257,13 +267,16 @@ impl Gpu {
                 tex(13),
                 tex(14),
                 tex(15),
+                // 16-17: scene colour and depth behind the water.
+                tex(16),
+                tex(17),
             ];
             let dsl = device
                 .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding), None)
                 .unwrap();
             let pool_sizes = [
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: FIF as u32 },
-                vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 14 * FIF as u32 },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 16 * FIF as u32 },
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: FIF as u32 },
             ];
             let dpool = device
@@ -302,6 +315,12 @@ impl Gpu {
                     depth_image: vk::Image::null(),
                     depth_mem: vk::DeviceMemory::null(),
                     depth_view: vk::ImageView::null(),
+                    scene_image: vk::Image::null(),
+                    scene_mem: vk::DeviceMemory::null(),
+                    scene_view: vk::ImageView::null(),
+                    scene_depth: vk::Image::null(),
+                    scene_depth_mem: vk::DeviceMemory::null(),
+                    scene_depth_view: vk::ImageView::null(),
                 },
                 mem_props,
                 dsl,
@@ -340,6 +359,7 @@ impl Gpu {
                 anisotropy,
                 textures: vec![],
                 sampler: vk::Sampler::null(),
+                scene_sampler: vk::Sampler::null(),
                 frame_idx: 0,
                 needs_resize: false,
                 uncapped: std::env::var_os("NO_VSYNC").is_some(),
@@ -383,7 +403,9 @@ impl Gpu {
                     wire,
                 ));
             }
-            // Water: same tiles and vertex shader (specialised), blended, no depth write.
+            // Water: same tiles and vertex shader (specialised); opaque, it composites the
+            // terrain behind it itself (refraction, absorption) from copies of the terrain
+            // colour and depth, and writes depth so its surface hides its own skirts.
             gpu.pipeline_water = gpu.build_pipeline(
                 vs,
                 include_bytes!(concat!(env!("OUT_DIR"), "/water.frag.spv")),
@@ -584,6 +606,14 @@ impl Gpu {
                 );
                 gpu.frames.push(Frame { pool, cmd, image_available, fence, tiles, indirect, trees, rocks, shadow_ubo, desc });
             }
+            let si = vk::SamplerCreateInfo::default()
+                .mag_filter(vk::Filter::LINEAR)
+                .min_filter(vk::Filter::LINEAR)
+                .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
+            gpu.scene_sampler = gpu.device.create_sampler(&si, None).unwrap();
+            gpu.write_scene_descriptors();
             gpu
         }
     }
@@ -897,10 +927,12 @@ impl Gpu {
             if caps.max_image_count > 0 {
                 count = count.min(caps.max_image_count);
             }
-            let mut usage = vk::ImageUsageFlags::COLOR_ATTACHMENT;
-            if caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
-                usage |= vk::ImageUsageFlags::TRANSFER_SRC;
-            }
+            // TRANSFER_SRC: the water pass copies the terrain image (and F12 captures).
+            assert!(
+                caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC),
+                "swapchain images cannot be copied (TRANSFER_SRC unsupported)"
+            );
+            let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC;
             let modes = self.surface_fn.get_physical_device_surface_present_modes(self.pdev, self.surface).unwrap_or_default();
             let present = [vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX]
                 .into_iter()
@@ -957,7 +989,7 @@ impl Gpu {
                         .array_layers(1)
                         .samples(vk::SampleCountFlags::TYPE_1)
                         .tiling(vk::ImageTiling::OPTIMAL)
-                        .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT),
+                        .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC),
                     None,
                 )
                 .unwrap();
@@ -981,6 +1013,38 @@ impl Gpu {
                     None,
                 )
                 .unwrap();
+            let (scene_image, scene_mem) = self.device_image(
+                fmt.format,
+                extent,
+                vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
+            );
+            let scene_view = self
+                .device
+                .create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(scene_image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(fmt.format)
+                        .subresource_range(color_range()),
+                    None,
+                )
+                .unwrap();
+            let (scene_depth, scene_depth_mem) = self.device_image(
+                DEPTH_FORMAT,
+                extent,
+                vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
+            );
+            let scene_depth_view = self
+                .device
+                .create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(scene_depth)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(DEPTH_FORMAT)
+                        .subresource_range(depth_range()),
+                    None,
+                )
+                .unwrap();
             self.sc = Swapchain {
                 handle,
                 images,
@@ -991,7 +1055,71 @@ impl Gpu {
                 depth_image,
                 depth_mem,
                 depth_view,
+                scene_image,
+                scene_mem,
+                scene_view,
+                scene_depth,
+                scene_depth_mem,
+                scene_depth_view,
             };
+        }
+    }
+
+    unsafe fn device_image(&self, format: vk::Format, extent: vk::Extent2D, usage: vk::ImageUsageFlags) -> (vk::Image, vk::DeviceMemory) {
+        unsafe {
+            let image = self
+                .device
+                .create_image(
+                    &vk::ImageCreateInfo::default()
+                        .image_type(vk::ImageType::TYPE_2D)
+                        .format(format)
+                        .extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 })
+                        .mip_levels(1)
+                        .array_layers(1)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .tiling(vk::ImageTiling::OPTIMAL)
+                        .usage(usage),
+                    None,
+                )
+                .unwrap();
+            let req = self.device.get_image_memory_requirements(image);
+            let t = find_mem(&self.mem_props, req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                .or_else(|| find_mem(&self.mem_props, req.memory_type_bits, vk::MemoryPropertyFlags::empty()))
+                .unwrap();
+            let mem = self
+                .device
+                .allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(t), None)
+                .unwrap();
+            self.device.bind_image_memory(image, mem, 0).unwrap();
+            (image, mem)
+        }
+    }
+
+    /// Point every frame's bindings 16-17 at the (resolution-dependent) scene copies.
+    fn write_scene_descriptors(&self) {
+        let info = |view| {
+            [vk::DescriptorImageInfo {
+                sampler: self.scene_sampler,
+                image_view: view,
+                image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            }]
+        };
+        let color = info(self.sc.scene_view);
+        let depth = info(self.sc.scene_depth_view);
+        for f in &self.frames {
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(f.desc)
+                    .dst_binding(16)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&color),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(f.desc)
+                    .dst_binding(17)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .image_info(&depth),
+            ];
+            unsafe { self.device.update_descriptor_sets(&writes, &[]) };
         }
     }
 
@@ -1006,6 +1134,12 @@ impl Gpu {
             self.device.destroy_image_view(self.sc.depth_view, None);
             self.device.destroy_image(self.sc.depth_image, None);
             self.device.free_memory(self.sc.depth_mem, None);
+            self.device.destroy_image_view(self.sc.scene_view, None);
+            self.device.destroy_image(self.sc.scene_image, None);
+            self.device.free_memory(self.sc.scene_mem, None);
+            self.device.destroy_image_view(self.sc.scene_depth_view, None);
+            self.device.destroy_image(self.sc.scene_depth, None);
+            self.device.free_memory(self.sc.scene_depth_mem, None);
         }
     }
 
@@ -1018,6 +1152,7 @@ impl Gpu {
             self.destroy_swapchain_resources();
         }
         self.create_swapchain(w, h);
+        self.write_scene_descriptors();
         self.needs_resize = false;
     }
 
@@ -1225,11 +1360,11 @@ impl Gpu {
             let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
             let ds = vk::PipelineDepthStencilStateCreateInfo::default()
                 .depth_test_enable(!sky)
-                .depth_write_enable(!water && !sky)
+                .depth_write_enable(!sky)
                 .depth_compare_op(vk::CompareOp::GREATER); // reversed Z
             let cba = [vk::PipelineColorBlendAttachmentState::default()
                 .color_write_mask(vk::ColorComponentFlags::RGBA)
-                .blend_enable(water)
+                .blend_enable(false)
                 .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
                 .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
                 .color_blend_op(vk::BlendOp::ADD)
@@ -1353,7 +1488,6 @@ impl Gpu {
                 Err(e) => panic!("acquire: {e:?}"),
             };
             let image = self.sc.images[image_index as usize];
-            let capture = capture.filter(|_| self.can_capture());
             self.device.reset_fences(&[fence]).unwrap();
             self.device
                 .reset_command_pool(self.frames[fi].pool, vk::CommandPoolResetFlags::empty())
@@ -1422,43 +1556,14 @@ impl Gpu {
             let stride = std::mem::size_of::<vk::DrawIndexedIndirectCommand>() as u32;
             let bytes = std::slice::from_raw_parts(push as *const Push as *const u8, std::mem::size_of::<Push>());
             // Sky first (covers the whole screen, no depth), then the terrain (plain +
-            // tessellated) in two indirect draws, trees (one instanced draw per species ×
-            // LOD), then the water, blended last.
+            // tessellated) in two indirect draws, trees and rocks (one instanced draw per
+            // kind × LOD); then the water, in a second pass that reads copies of all that.
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline_sky);
             d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::ALL_GRAPHICS, 0, bytes);
             d.cmd_draw(cmd, 3, 1, 0, 0);
-            for (pass, (pipe, first, count)) in [
-                (self.pipeline, 0, draws.coarse),
-                (self.pipeline_tess.unwrap_or(self.pipeline), draws.coarse, draws.voxel),
-                (self.pipeline_water, (INDIRECT_WATER * MAX_DRAWS) as u32, draws.water),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                if pass == 2 && !self.tree_draws.is_empty() {
-                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline_tree);
-                    d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[desc], &[]);
-                    d.cmd_bind_vertex_buffers(cmd, 0, &[self.tree_vb.buf, tree_inst], &[0, 0]);
-                    d.cmd_bind_index_buffer(cmd, self.tree_ib.buf, 0, vk::IndexType::UINT32);
-                    d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::ALL_GRAPHICS, 0, bytes);
-                    for b in self.tree_draws.iter().filter(|b| b.screen) {
-                        let (first_index, index_count, vertex_offset) = self.tree_meshes[b.species as usize][b.lod as usize];
-                        d.cmd_draw_indexed(cmd, index_count, b.count, first_index, vertex_offset, b.first);
-                    }
-                }
-                if pass == 2 && !self.rock_draws.is_empty() {
-                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline_rock);
-                    d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[desc], &[]);
-                    d.cmd_bind_vertex_buffers(cmd, 0, &[self.rock_vb.buf, rock_inst], &[0, 0]);
-                    d.cmd_bind_index_buffer(cmd, self.rock_ib.buf, 0, vk::IndexType::UINT32);
-                    d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::ALL_GRAPHICS, 0, bytes);
-                    for b in self.rock_draws.iter().filter(|b| b.screen) {
-                        let (first_index, index_count, vertex_offset) = self.rock_lods[b.lod as usize];
-                        d.cmd_draw_indexed(cmd, index_count, b.count, first_index, vertex_offset, b.first);
-                    }
-                }
+            let draw = |pipe, first: u32, count: u32| {
                 if count == 0 {
-                    continue;
+                    return;
                 }
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe);
                 d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[desc], &[]);
@@ -1473,8 +1578,152 @@ impl Gpu {
                         d.cmd_draw_indexed_indirect(cmd, indirect, base + (i * stride) as u64, 1, stride);
                     }
                 }
+            };
+            draw(self.pipeline, 0, draws.coarse);
+            draw(self.pipeline_tess.unwrap_or(self.pipeline), draws.coarse, draws.voxel);
+            if !self.tree_draws.is_empty() {
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline_tree);
+                d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[desc], &[]);
+                d.cmd_bind_vertex_buffers(cmd, 0, &[self.tree_vb.buf, tree_inst], &[0, 0]);
+                d.cmd_bind_index_buffer(cmd, self.tree_ib.buf, 0, vk::IndexType::UINT32);
+                d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::ALL_GRAPHICS, 0, bytes);
+                for b in self.tree_draws.iter().filter(|b| b.screen) {
+                    let (first_index, index_count, vertex_offset) = self.tree_meshes[b.species as usize][b.lod as usize];
+                    d.cmd_draw_indexed(cmd, index_count, b.count, first_index, vertex_offset, b.first);
+                }
+            }
+            if !self.rock_draws.is_empty() {
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline_rock);
+                d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[desc], &[]);
+                d.cmd_bind_vertex_buffers(cmd, 0, &[self.rock_vb.buf, rock_inst], &[0, 0]);
+                d.cmd_bind_index_buffer(cmd, self.rock_ib.buf, 0, vk::IndexType::UINT32);
+                d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::ALL_GRAPHICS, 0, bytes);
+                for b in self.rock_draws.iter().filter(|b| b.screen) {
+                    let (first_index, index_count, vertex_offset) = self.rock_lods[b.lod as usize];
+                    d.cmd_draw_indexed(cmd, index_count, b.count, first_index, vertex_offset, b.first);
+                }
             }
             d.cmd_end_rendering(cmd);
+
+            if draws.water > 0 {
+                // Water: copy the terrain colour and depth, then shade the sea on top with
+                // both copies as inputs.
+                use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
+                let to_copy = [
+                    vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(S::COLOR_ATTACHMENT_OUTPUT)
+                        .src_access_mask(A::COLOR_ATTACHMENT_WRITE)
+                        .dst_stage_mask(S::COPY)
+                        .dst_access_mask(A::TRANSFER_READ)
+                        .old_layout(L::COLOR_ATTACHMENT_OPTIMAL)
+                        .new_layout(L::TRANSFER_SRC_OPTIMAL)
+                        .image(image)
+                        .subresource_range(color_range()),
+                    // Previous frame's water pass may still be reading it.
+                    vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(S::FRAGMENT_SHADER)
+                        .dst_stage_mask(S::COPY)
+                        .dst_access_mask(A::TRANSFER_WRITE)
+                        .old_layout(L::UNDEFINED)
+                        .new_layout(L::TRANSFER_DST_OPTIMAL)
+                        .image(self.sc.scene_image)
+                        .subresource_range(color_range()),
+                    vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(S::LATE_FRAGMENT_TESTS)
+                        .src_access_mask(A::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                        .dst_stage_mask(S::COPY)
+                        .dst_access_mask(A::TRANSFER_READ)
+                        .old_layout(L::DEPTH_ATTACHMENT_OPTIMAL)
+                        .new_layout(L::TRANSFER_SRC_OPTIMAL)
+                        .image(self.sc.depth_image)
+                        .subresource_range(depth_range()),
+                    vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(S::FRAGMENT_SHADER)
+                        .dst_stage_mask(S::COPY)
+                        .dst_access_mask(A::TRANSFER_WRITE)
+                        .old_layout(L::UNDEFINED)
+                        .new_layout(L::TRANSFER_DST_OPTIMAL)
+                        .image(self.sc.scene_depth)
+                        .subresource_range(depth_range()),
+                ];
+                d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&to_copy));
+                let layers = vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                };
+                let region = vk::ImageCopy::default()
+                    .src_subresource(layers)
+                    .dst_subresource(layers)
+                    .extent(vk::Extent3D { width: self.sc.extent.width, height: self.sc.extent.height, depth: 1 });
+                d.cmd_copy_image(cmd, image, L::TRANSFER_SRC_OPTIMAL, self.sc.scene_image, L::TRANSFER_DST_OPTIMAL, &[region]);
+                let depth_layers = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::DEPTH, ..layers };
+                let depth_region = region.src_subresource(depth_layers).dst_subresource(depth_layers);
+                d.cmd_copy_image(
+                    cmd,
+                    self.sc.depth_image,
+                    L::TRANSFER_SRC_OPTIMAL,
+                    self.sc.scene_depth,
+                    L::TRANSFER_DST_OPTIMAL,
+                    &[depth_region],
+                );
+                let after_copy = [
+                    vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(S::COPY)
+                        .src_access_mask(A::TRANSFER_READ)
+                        .dst_stage_mask(S::COLOR_ATTACHMENT_OUTPUT)
+                        .dst_access_mask(A::COLOR_ATTACHMENT_WRITE)
+                        .old_layout(L::TRANSFER_SRC_OPTIMAL)
+                        .new_layout(L::COLOR_ATTACHMENT_OPTIMAL)
+                        .image(image)
+                        .subresource_range(color_range()),
+                    vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(S::COPY)
+                        .src_access_mask(A::TRANSFER_WRITE)
+                        .dst_stage_mask(S::FRAGMENT_SHADER)
+                        .dst_access_mask(A::SHADER_SAMPLED_READ)
+                        .old_layout(L::TRANSFER_DST_OPTIMAL)
+                        .new_layout(L::SHADER_READ_ONLY_OPTIMAL)
+                        .image(self.sc.scene_image)
+                        .subresource_range(color_range()),
+                    vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(S::COPY)
+                        .src_access_mask(A::TRANSFER_READ)
+                        .dst_stage_mask(S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS)
+                        .dst_access_mask(A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                        .old_layout(L::TRANSFER_SRC_OPTIMAL)
+                        .new_layout(L::DEPTH_ATTACHMENT_OPTIMAL)
+                        .image(self.sc.depth_image)
+                        .subresource_range(depth_range()),
+                    vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(S::COPY)
+                        .src_access_mask(A::TRANSFER_WRITE)
+                        .dst_stage_mask(S::FRAGMENT_SHADER)
+                        .dst_access_mask(A::SHADER_SAMPLED_READ)
+                        .old_layout(L::TRANSFER_DST_OPTIMAL)
+                        .new_layout(L::SHADER_READ_ONLY_OPTIMAL)
+                        .image(self.sc.scene_depth)
+                        .subresource_range(depth_range()),
+                ];
+                d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&after_copy));
+                let color = [vk::RenderingAttachmentInfo::default()
+                    .image_view(self.sc.views[image_index as usize])
+                    .image_layout(L::COLOR_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::LOAD)
+                    .store_op(vk::AttachmentStoreOp::STORE)];
+                let depth = vk::RenderingAttachmentInfo::default()
+                    .image_view(self.sc.depth_view)
+                    .image_layout(L::DEPTH_ATTACHMENT_OPTIMAL)
+                    .load_op(vk::AttachmentLoadOp::LOAD)
+                    .store_op(vk::AttachmentStoreOp::DONT_CARE);
+                d.cmd_begin_rendering(
+                    cmd,
+                    &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&color).depth_attachment(&depth),
+                );
+                draw(self.pipeline_water, (INDIRECT_WATER * MAX_DRAWS) as u32, draws.water);
+                d.cmd_end_rendering(cmd);
+            }
 
             if capture.is_some() {
                 self.record_capture(cmd, image);
@@ -1629,16 +1878,6 @@ impl Gpu {
         }
     }
 
-    fn can_capture(&self) -> bool {
-        // Swapchain was created with TRANSFER_SRC when supported.
-        unsafe {
-            self.surface_fn
-                .get_physical_device_surface_capabilities(self.pdev, self.surface)
-                .map(|c| c.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC))
-                .unwrap_or(false)
-        }
-    }
-
     unsafe fn record_capture(&mut self, cmd: vk::CommandBuffer, image: vk::Image) {
         unsafe {
             let size = self.sc.extent.width as u64 * self.sc.extent.height as u64 * 4;
@@ -1740,6 +1979,7 @@ impl Drop for Gpu {
                 self.device.free_memory(mem, None);
             }
             self.device.destroy_sampler(self.sampler, None);
+            self.device.destroy_sampler(self.scene_sampler, None);
             if let Some((b, _)) = &self.capture_buf {
                 self.destroy_buffer(b);
             }

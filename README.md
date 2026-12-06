@@ -193,8 +193,31 @@ surface est sous l'eau (fonds jusqu'à ~−630 m) ; `[` et `]` déplacent le niv
   constant*. Là où le sol est plus haut, l'eau passe dessous et le test de profondeur la cache.
 - L'altitude de chaque sommet est calculée au second ordre depuis l'origine de la tuile
   (précise au millimètre sans coordonnées f32 à l'échelle de la planète).
-- Couleur selon la profondeur d'eau (turquoise transparent au bord, bleu sombre au large),
-  reflet du vrai ciel de l'atmosphère (Fresnel de Schlick) et reflet du soleil.
+- **Vagues** (`shaders/water.glsl`) : 48 trains de vagues directionnels, de la houle de 36 m
+  aux rides de 5 cm, dispersion d'eau profonde (ω² = g k), profil exp(sin θ − 1) (crêtes
+  pointues, creux plats), amorties quand le fond remonte. Chaque vecteur d'onde fait un nombre
+  entier de cycles sur 8192 voxels du réseau : la phase est calculée exactement depuis l'origine
+  entière de la tuile (pas de coordonnées f32 à l'échelle de la planète, pas de couture entre
+  tuiles). Les grandes vagues déplacent la géométrie (celles que l'espacement des sommets de la
+  tuile peut porter, ≥ 4 quads), toutes courbent la normale par pixel ; celles plus fines que le
+  pixel élargissent le lobe spéculaire au lieu de scintiller. Les jupes de l'eau pendent sous
+  les vagues pour boucher les fissures entre tuiles de LOD différents.
+- **Rendu en deux temps** : le terrain est dessiné, puis sa couleur et sa profondeur sont
+  copiées ; l'eau (opaque) compose elle-même ce qu'il y a derrière :
+  - réfraction (IOR 1,333) avec rejet des échantillons hors de l'eau (le rivage), flou du fond
+    selon l'épaisseur d'eau traversée ;
+  - absorption de Beer-Lambert par canal le long du vrai trajet sous l'eau (le rouge disparaît
+    en quelques mètres, le bleu-vert porte ~15 m) et diffusion : turquoise sur le sable, bleu
+    marine au large, sans couleurs codées en dur ;
+  - réflexions en espace écran (marche de rayon sur la profondeur du terrain : collines et
+    rivages se reflètent), vrai ciel de l'atmosphère ailleurs, Fresnel, reflet du soleil GGX
+    (ombré par le relief et les arbres), perspective aérienne au loin ;
+  - écume en dentelle (Voronoï + bruit) : liseré sur le sable, rouleaux qui avancent vers la
+    plage, moutons sur les plus hautes crêtes ; lumière à travers les crêtes face au soleil.
+- **Le fond** (`terrain.frag`) reçoit la lumière atténuée par l'eau au-dessus et des caustiques
+  animées, vu d'en haut comme d'en dessous.
+- **Sous l'eau** : brouillard d'eau sur le terrain, surface vue d'en dessous avec la fenêtre de
+  Snell et la réflexion totale au-delà.
 
 ## Atmosphère (`shaders/atmosphere.glsl`, `shaders/sky.frag`)
 
@@ -245,7 +268,8 @@ sont recyclés qu'une fois sortis des frames en vol. Les tan() de la projection 
 normale octaédrique snorm16×2) ; les coordonnées du réseau ne sont pas stockées mais déduites de
 `gl_VertexIndex`. Positions en f64 côté CPU, rendu relatif à la caméra (précision millimétrique à
 63 km du centre), profondeur inversée infinie en D32F (plan proche à 1 cm). Un index buffer
-partagé, **un `vkCmdDrawIndexedIndirect` pour toute la planète**, plus un pour l'eau. Les bordures sont tracées
+partagé, **un `vkCmdDrawIndexedIndirect` pour toute la planète**, plus un pour l'eau
+(après copie de la couleur et de la profondeur du terrain). Les bordures sont tracées
 analytiquement dans le fragment shader (anticrénelage par `fwidth`, fondu quand un voxel fait
 moins de ~3 px) : voxel (noir), bloc de 32 (orange), bloc de 1024 (cyan).
 

@@ -19,7 +19,7 @@ layout(location = 10) in float vDisp;
 
 layout(push_constant) uniform PC {
     mat4 viewProj;
-    vec4 sunDir;
+    vec4 sunDir; // w: time (s)
     vec4 target;
     vec4 params; // xy: viewport, z: grid mode (0 off, 1 voxels, 2 voxels + blocks), w: sea level
     vec4 camPos;
@@ -35,6 +35,7 @@ layout(location = 0) out vec4 outColor;
 #include "common.glsl"
 #include "atmosphere.glsl"
 #include "shadow.glsl"
+#include "water.glsl"
 
 // Roughness floor: vegetation and sand are never glossy, wet-looking rock is.
 const float ROUGH_MIN[4] = float[](0.75, 0.6, 0.35, 0.3);
@@ -171,10 +172,25 @@ void main() {
     float under = vForest * w[GRASS] * (1.0 - smoothstep(900.0, 1500.0, dist));
     vec3 direct = (albedo * (1.0 - F) + spec) * sun * ndl * shadow;
     vec3 ambient = albedo * mix(BOUNCE, SKY, dot(Nw, up) * 0.5 + 0.5) * ao * daylight * (1.0 - 0.45 * under);
+    // Under the sea: sunlight dimmed by the water above, caustics.
+    if (vAlt < sea) {
+        vec3 sunF, skyF;
+        underwaterLight(sea - vAlt, up, L, vOriginFace.xy, g, pc.sunDir.w, max(length(gx), length(gy)), sunF, skyF);
+        direct *= sunF;
+        ambient *= skyF;
+    }
     vec3 col = direct + ambient;
 
+    // --- camera under the sea: underwater fog instead of air (the surface seen from
+    // below, and what lies above it, are handled by the water pass).
+    bool camUnder = length(pc.camPos.xyz) - pc.camPos.w < sea;
+    if (camUnder && vAlt < sea) {
+        vec3 T = exp(-WATER_EXT * dist);
+        col = col * T + waterInscatter(sun, dot(up, L), daylight) * (1.0 - T);
+    }
+
     // --- aerial perspective: air between the camera and this point.
-    if (dist > 30.0) {
+    if (dist > 30.0 && !camUnder) {
         vec3 ins, tr;
         int n = int(clamp(dist / 2000.0, 4.0, 12.0));
         atmosphere(pc.camPos.xyz, vRel / dist, dist, L, n, ign(gl_FragCoord.xy), ins, tr);

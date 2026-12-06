@@ -90,6 +90,8 @@ struct App {
     rock_buckets: Vec<rocks::Bucket>,
     lod_us: f64,
     bench_start: Instant,
+    /// Clock of the sea animation.
+    start: Instant,
 }
 
 fn fmt_len(m: f64) -> String {
@@ -310,7 +312,7 @@ impl App {
         };
         let push = Push {
             view_proj: self.cam.view_proj(w as f32 / h as f32).to_cols_array_2d(),
-            sun_dir: [sun.x, sun.y, sun.z, 0.0],
+            sun_dir: [sun.x, sun.y, sun.z, self.start.elapsed().as_secs_f32()], // w: time (waves)
             target,
             params: [w as f32, h as f32, self.grid as f32, lod.sea_level as f32],
             cam_pos: [self.cam.pos.x as f32, self.cam.pos.y as f32, self.cam.pos.z as f32, RADIUS as f32],
@@ -540,6 +542,7 @@ fn main() {
         rock_buckets: Vec::new(),
         lod_us: 0.0,
         bench_start: Instant::now(),
+        start: Instant::now(),
     };
     el.run_app(&mut app).unwrap();
     // Drop GPU before the window.

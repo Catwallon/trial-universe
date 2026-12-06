@@ -5,6 +5,8 @@ fn main() {
     println!("cargo:rerun-if-changed=shaders/common.glsl");
     println!("cargo:rerun-if-changed=shaders/atmosphere.glsl");
     println!("cargo:rerun-if-changed=shaders/shadow.glsl");
+    println!("cargo:rerun-if-changed=shaders/water.glsl");
+    println!("cargo:rerun-if-changed=shaders/waves.glsl");
     for name in ["terrain.vert", "terrain.tesc", "terrain.tese", "terrain.frag", "water.frag", "tree.vert", "tree.frag", "tree_shadow.frag", "sky.vert", "sky.frag", "rock.vert", "rock.frag"] {
         let src = format!("shaders/{name}");
         println!("cargo:rerun-if-changed={src}");

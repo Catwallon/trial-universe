@@ -24,6 +24,8 @@ pub const FRAMES_IN_FLIGHT: u64 = 2;
 pub const EDIT_VOXEL_PX: f64 = 2.0;
 /// Voxel tiles closer than this get the tessellated (displaced) pipeline.
 pub const DISPLACE_RANGE: f64 = 12.0;
+/// Highest wave crest + swash above mean sea level (m), see water.frag / terrain.vert.
+pub const WAVE_MARGIN: f64 = 1.5;
 
 /// Per-draw data read by the vertex shader (std430, 64 bytes).
 #[repr(C)]
@@ -523,7 +525,8 @@ impl Lod {
         let mut finest = ROOT_LEVEL;
         for (key, r, h_min, _, screen) in draws {
             finest = finest.min(key.level);
-            if screen && h_min < self.sea_level {
+            // Margin: waves run up the beach above the mean sea level.
+            if screen && h_min < self.sea_level + WAVE_MARGIN {
                 out_water.push(out_gpu.len() as u32);
             }
             let c_len = r.center.length();
