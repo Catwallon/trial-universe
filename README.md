@@ -1,16 +1,19 @@
 # trial-universe — planète voxel 1/100
 
-Rust + Vulkan 1.3 (ash, winit). Planète de rayon 63,71 km (Terre / 100) en voxels de 2,5 mm,
+Rust + Vulkan 1.3 (ash, winit). Planète de rayon 63,71 km (Terre / 100) en voxels de 25 cm,
 coins déformables (étirement max ×1,5), bordures de voxels affichées, relief procédural à
-l'échelle **réelle** de la Terre (1:1).
+l'échelle **réelle** de la Terre (1:1), eau, matériaux PBR photoréalistes (un voxel = un
+matériau).
 
 ```bash
+./tools/fetch_materials.sh          # une fois : télécharge les matériaux (~106 Mo, CC0)
 cargo run --release                 # vue orbitale
-cargo run --release -- --preset 3   # à 3,5 cm du sol
+cargo run --release -- --preset 3   # à 60 cm du sol
 cargo test --release
 ```
 
-Requiert `glslc` (shaderc) pour compiler les shaders au build.
+Requiert `glslc` (shaderc) pour compiler les shaders au build. Sans les matériaux, le jeu tourne
+avec des couleurs unies.
 
 ## Contrôles
 
@@ -18,14 +21,14 @@ Requiert `glslc` (shaderc) pour compiler les shaders au build.
 |---|---|
 | clic gauche | capturer la souris (Échap pour relâcher) |
 | ZQSD / WASD, Espace, C | se déplacer (vitesse ∝ altitude), Maj = ×5, molette = multiplicateur |
-| 1 … 6 | orbite · 1,7 m · 3,5 cm · au-dessus du plus haut sommet · coin du cube · rivage |
+| 1 … 8 | orbite · prairie à 1,7 m · prairie à 60 cm · au-dessus du plus haut sommet · coin du cube · rivage · désert · pente rocheuse |
 | `[` / `]` | baisser / monter le niveau de la mer (10 m, Maj = 100 m) |
 | E / Q | monter / descendre le coin visé (point rouge) |
 | flèches | glisser le coin visé dans le plan de la surface |
 | R / Retour arrière | réinitialiser le coin / tous les coins |
-| G | bordures on/off · `+` / `-` : seuil LOD · F12 : capture `.ppm` |
+| G | bordures : voxels / voxels + blocs de 32 et 1024 / aucune · `+` / `-` : seuil LOD · F12 : capture `.ppm` |
 
-Options : `--preset N`, `--screenshot fichier.ppm`, `--demo-edits`, `--bench N`, variable `LOD_DEBUG=1`.
+Options : `--preset N`, `--screenshot fichier.ppm`, `--demo-edits`, `--bench N` (`--still` : caméra immobile). Variables : `NO_VSYNC=1` (mesure sans vsync), `TESS_WIRE=1` (fil de fer de la tessellation), `LOD_DEBUG=1`.
 
 ## Relief (`terrain.rs`)
 
@@ -40,6 +43,9 @@ de bruit de gradient f64, de 2000 km à 3,75 mm.
 | Détail du terrain | 300 → 9 m | ±25 m |
 | Rochers / sol | 6 m → 4,7 cm | ±45 cm |
 | Graviers | 3 cm → 3,75 mm | ±2,5 mm |
+
+Les octaves plus courtes que 2 voxels (50 cm) ne sont pas dans la géométrie : à cette échelle,
+ce sont les matériaux (relief par tessellation et cartes de normales) qui portent le détail.
 
 Conséquence honnête du 1:1 : une planète de 127 km de diamètre n'est qu'un morceau de « Terre ».
 La couche continentale y est presque constante ; on découpe la planète dans un continent, et le
@@ -56,9 +62,45 @@ relief total fait environ 1,7 km (ordre de grandeur Massif central / Pyrénées)
 **Voxels liés, surface lisse.** Le réseau de voxels suit le relief : chaque coin de surface
 est posé sur le relief à sa propre position, et comme les voxels voisins partagent leurs coins,
 la surface est continue, sans marches. Les voxels se cisaillent dans les pentes ; mesuré sur
-845 000 arêtes de 400 tuiles tirées au hasard, l'étirement maximal est de ×1,405, donc la
+845 000 arêtes de 400 tuiles tirées au hasard, l'étirement maximal est de ×1,22, donc la
 règle ×1,5 tient naturellement sur ce relief (test `voxel_stretch_on_relief`). Les coins
 déplacés à la main (±0,25 voxel) s'ajoutent par-dessus.
+
+## Matériaux (`materials.rs`, `shaders/terrain.frag`)
+
+Quatre matériaux PBR CC0 d'[ambientCG](https://ambientcg.com/), en 2K, avec couleur, normales,
+rugosité, occlusion ambiante et hauteur : **Grass004** (herbe), **Ground080** (sable),
+**Rock058** (roche), **Snow010A** (neige / glace des pôles). `tools/fetch_materials.sh` les
+télécharge dans `assets/` (hors git).
+
+**Un voxel = un matériau.** Règles, par ordre de priorité :
+1. **Roche** sur les pentes raides : pente du relief > 14° mesurée à l'échelle du paysage (32 m),
+   ou falaise locale > 38°.
+2. **Neige / glace** aux pôles (latitude > ~56°, plus bas en altitude).
+3. **Sable** au bord de l'eau (moins de 4 m au-dessus de la mer, et le fond marin) et dans les
+   zones désertiques (bruit basse fréquence, régions d'environ 20 km).
+4. **Herbe** partout ailleurs.
+
+- La pente « raide » est mesurée à échelle fixe et non sur le maillage, dont la résolution change
+  avec le LOD : sinon la roche apparaîtrait et disparaîtrait en s'approchant. Le relief filtré à
+  64 m est échantillonné sur une grille globale de 32 m, identique pour toutes les tuiles, et la
+  pente est stockée dans chaque sommet.
+- Le matériau est décidé avec les valeurs au **centre du voxel**, extrapolées exactement depuis
+  les dérivées écran, donc tout le voxel a le même matériau ; un léger tirage par voxel rend les
+  frontières naturelles. Quand un voxel devient plus petit qu'un pixel, les matériaux se fondent
+  en douceur (sinon ça scintille).
+- **Relief réel (tessellation + displacement)** : à moins de 12 m, chaque triangle des tuiles
+  voxel est subdivisé sur le GPU (une micro-arête ≈ 10 px, 24 subdivisions max) et soulevé par la
+  carte de hauteur des matériaux : roche 25 cm, sable et neige 6 cm, herbe 4 cm. Vraie
+  géométrie, donc vraies silhouettes. Les hauteurs sont mélangées de façon continue entre
+  matériaux (pas de fissure entre deux voxels différents) ; le niveau de subdivision d'une arête
+  ne dépend que de ses deux extrémités (pas de fissure entre triangles). Un patch n'est
+  subdivisé que si son relief dépasse 2 px à l'écran ; le déplacement s'estompe entre 6 et
+  12 m ; les jupes ne sont ni subdivisées ni déplacées.
+- Rendu : textures à l'échelle réelle (1,5 à 2,5 m), ombres propres par marche dans la carte de
+  hauteur jusqu'à 15 m, GGX, ciel hémisphérique, occlusion ambiante, anticrénelage spéculaire
+  géométrique, tone mapping ACES, anisotrope 16×, mipmaps générés sur GPU.
+- Soleil local : 40° au-dessus de l'horizon où que l'on soit (pas de cycle jour/nuit).
 
 ## Eau
 
@@ -77,17 +119,17 @@ surface est sous l'eau (fonds jusqu'à ~−630 m) ; `[` et `]` déplacent le niv
 
 ## Architecture
 
-**Ordres de grandeur.** ~8·10¹⁵ voxels en surface, ~7·10²² en volume : rien ne peut être stocké
+**Ordres de grandeur.** ~8·10¹¹ voxels en surface, ~7·10¹⁹ en volume : rien ne peut être stocké
 explicitement. La sphère est *implicite* (fonction analytique des indices du réseau) ; seuls les
 coins déplacés sont stockés (`HashMap`, 4 octets par coin).
 
-**Réseau** (`planet.rs`). Cube-sphère à projection équi-angulaire (tan), N = 40 030 174 cellules
-par arête de face (= quart de méridien / 2,5 mm). Un coin est identifié par ses coordonnées
+**Réseau** (`planet.rs`). Cube-sphère à projection équi-angulaire (tan), N = 400 302 cellules
+par arête de face (= quart de méridien / 25 cm). Un coin est identifié par ses coordonnées
 entières sur le cube (X,Y,Z) ∈ [0,N]³ + couche radiale k : un coin sur une arête ou un sommet du
 cube a un identifiant unique quelle que soit la face, les coutures sont exactes par construction.
 
 **Coins déformables.** Chaque coin peut se déplacer de ±0,25 cellule par axe (quantifié en i8,
-résolution ≈ 5 µm). Comme deux voxels voisins partagent leurs coins, chaque arête reste dans
+résolution ≈ 0,5 mm). Comme deux voxels voisins partagent leurs coins, chaque arête reste dans
 [0,5 ; 1,5] cellule : la contrainte ×1,5 est garantie localement, sans solveur. Un coin sur une
 arête du cube peut glisser sur la face voisine (repli sur le cube).
 
@@ -106,11 +148,15 @@ sont recyclés qu'une fois sortis des frames en vol. Les tan() de la projection 
 
 **Rendu** (`gpu.rs`, `shaders/`). Vertex de 16 octets (position f32 relative à la tuile +
 normale octaédrique snorm16×2) ; les coordonnées du réseau ne sont pas stockées mais déduites de
-`gl_VertexIndex`. Positions en f64 côté CPU, rendu relatif à la caméra (le 2,5 mm reste exact à
-63 km du centre), profondeur inversée infinie en D32F (plan proche à 0,5 mm). Un index buffer
+`gl_VertexIndex`. Positions en f64 côté CPU, rendu relatif à la caméra (précision millimétrique à
+63 km du centre), profondeur inversée infinie en D32F (plan proche à 1 cm). Un index buffer
 partagé, **un `vkCmdDrawIndexedIndirect` pour toute la planète**, plus un pour l'eau. Les bordures sont tracées
 analytiquement dans le fragment shader (anticrénelage par `fwidth`, fondu quand un voxel fait
 moins de ~3 px) : voxel (noir), bloc de 32 (orange), bloc de 1024 (cyan).
 
-Mesuré sur Intel Panther Lake (iGPU), en vol continu : 120 fps (vsync) à toutes les altitudes,
-0,2 à 0,6 ms CPU par frame pour LOD et culling, jusqu'à ~1000 tuiles près du sol.
+Mesuré sur Intel Panther Lake (iGPU), fenêtre HiDPI en 2880×1620 (4,7 Mpx), caméra immobile,
+sans vsync : 65 à 76 fps sur les vues au sol, 120 en orbite. Détail du coût au sol : la
+tessellation ≈ 10 %, les ombres de carte de hauteur ≈ 0, l'échantillonnage des textures
+(RGBA8 non compressées) l'essentiel ; sans textures, le même shader tourne à 130 fps. Piste
+suivante : compression GPU des textures (BC1/BC4/BC5, 4× moins de bande passante).
+LOD et culling : 0,5 à 0,6 ms CPU par image.

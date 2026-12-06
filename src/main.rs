@@ -1,6 +1,7 @@
 mod camera;
 mod gpu;
 mod lod;
+mod materials;
 mod mesh;
 mod planet;
 mod terrain;
@@ -29,16 +30,18 @@ struct Args {
     max_frames: u64,
     demo_edits: bool,
     bench: u64,
+    still: bool,
 }
 
 fn parse_args() -> Args {
-    let mut a = Args { preset: 1, screenshot: None, max_frames: 600, demo_edits: false, bench: 0 };
+    let mut a = Args { preset: 1, screenshot: None, max_frames: 600, demo_edits: false, bench: 0, still: false };
     let mut it = std::env::args().skip(1);
     while let Some(s) = it.next() {
         match s.as_str() {
             "--preset" => a.preset = it.next().and_then(|v| v.parse().ok()).unwrap_or(1),
             "--screenshot" => a.screenshot = it.next().map(PathBuf::from),
             "--bench" => a.bench = it.next().and_then(|v| v.parse().ok()).unwrap_or(600),
+            "--still" => a.still = true,
             "--demo-edits" => a.demo_edits = true,
             "--max-frames" => a.max_frames = it.next().and_then(|v| v.parse().ok()).unwrap_or(600),
             _ => eprintln!("unknown argument: {s}"),
@@ -60,7 +63,8 @@ struct App {
     cam: Camera,
     keys: HashSet<KeyCode>,
     grabbed: bool,
-    grid: bool,
+    /// Voxel borders: 0 off, 1 voxels, 2 voxels + 32/1024 blocks.
+    grid: u32,
     last: Instant,
     title_t: f64,
     frames_since_title: u32,
@@ -193,7 +197,7 @@ impl App {
             k(KeyCode::KeyW) - k(KeyCode::KeyS),
         );
         let mut m = m;
-        if self.args.bench > 0 {
+        if self.args.bench > 0 && !self.args.still {
             m.z = 1.0; // fly forward continuously: worst case for streaming
         }
         let boost = self.keys.contains(&KeyCode::ShiftLeft);
@@ -223,7 +227,7 @@ impl App {
             viewport_h: h as f64,
         };
         let t0 = Instant::now();
-        lod.update(&view, &mut self.draws, &mut self.slots, &mut self.water);
+        let n_coarse = lod.update(&view, &mut self.draws, &mut self.slots, &mut self.water);
         self.lod_us += t0.elapsed().as_secs_f64() * 1e6;
         if self.args.bench > 0 && self.frame == self.args.bench {
             let secs = (now - self.bench_start).as_secs_f64();
@@ -238,7 +242,7 @@ impl App {
             );
             el.exit();
         }
-        let n = gpu.upload(&self.draws, &self.slots, &self.water);
+        let n = gpu.upload(&self.draws, &self.slots, &self.water, n_coarse);
 
         let target = match &self.target {
             Some(t) => {
@@ -250,12 +254,18 @@ impl App {
             }
             None => [0.0; 4],
         };
-        let sun = DVec3::new(0.55, 0.45, 0.70).normalize().as_vec3();
+        // Local sun: 40° above the horizon wherever the camera is (permanent afternoon).
+        let up = self.cam.pos.normalize();
+        let east = DVec3::Y.cross(up).try_normalize().unwrap_or(DVec3::X);
+        let north = up.cross(east);
+        let sun = (up * 40f64.to_radians().sin()
+            + (east * 0.6 + north * 0.8).normalize() * 40f64.to_radians().cos())
+        .as_vec3();
         let push = Push {
             view_proj: self.cam.view_proj(w as f32 / h as f32).to_cols_array_2d(),
             sun_dir: [sun.x, sun.y, sun.z, 0.0],
             target,
-            params: [w as f32, h as f32, self.grid as u32 as f32, lod.sea_level as f32],
+            params: [w as f32, h as f32, self.grid as f32, lod.sea_level as f32],
             cam_pos: [self.cam.pos.x as f32, self.cam.pos.y as f32, self.cam.pos.z as f32, RADIUS as f32],
         };
 
@@ -320,7 +330,15 @@ impl ApplicationHandler for App {
             el.create_window(Window::default_attributes().with_title("Planète voxel").with_inner_size(LogicalSize::new(1600, 900)))
                 .unwrap(),
         );
-        let gpu = Gpu::new(&window);
+        let t0 = Instant::now();
+        let mats = materials::load(&materials::default_dir());
+        if mats.loaded.is_empty() {
+            eprintln!("materials: none found, using flat colours (run tools/fetch_materials.sh)");
+        } else {
+            println!("materials: {} loaded in {:.2}s", mats.loaded.join(", "), t0.elapsed().as_secs_f64());
+        }
+        let gpu = Gpu::new(&window, &mats);
+        drop(mats);
         println!("GPU: {}", gpu.gpu_name);
         let lod = unsafe { Lod::new(gpu.arena.ptr as *mut mesh::Vertex, gpu::ARENA_SLOTS) };
         self.gpu = Some(gpu);
@@ -361,7 +379,7 @@ impl ApplicationHandler for App {
                 self.keys.insert(code);
                 match code {
                     KeyCode::Escape => self.set_grab(false),
-                    KeyCode::KeyG if !event.repeat => self.grid = !self.grid,
+                    KeyCode::KeyG if !event.repeat => self.grid = (self.grid + 1) % 3,
                     KeyCode::F12 if !event.repeat => self.want_shot = true,
                     KeyCode::Digit1 => self.cam.preset(1),
                     KeyCode::Digit2 => self.cam.preset(2),
@@ -369,6 +387,8 @@ impl ApplicationHandler for App {
                     KeyCode::Digit4 => self.cam.preset(4),
                     KeyCode::Digit5 => self.cam.preset(5),
                     KeyCode::Digit6 => self.cam.preset(6),
+                    KeyCode::Digit7 => self.cam.preset(7),
+                    KeyCode::Digit8 => self.cam.preset(8),
                     KeyCode::BracketRight | KeyCode::BracketLeft => {
                         if let Some(l) = &mut self.lod {
                             let step = if self.keys.contains(&KeyCode::ShiftLeft) { 100.0 } else { 10.0 };
@@ -428,7 +448,7 @@ fn main() {
         cam,
         keys: HashSet::new(),
         grabbed: false,
-        grid: true,
+        grid: 1,
         last: Instant::now(),
         title_t: 0.0,
         frames_since_title: 0,

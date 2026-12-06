@@ -22,11 +22,23 @@ pub const TILE_VERTS: usize = GRID_VERTS + SKIRT_VERTS; // 1221
 const EXT: usize = GRID_V + 2; // grid with a 1-node ring for normals / neighbours
 const EXT2: usize = EXT * EXT;
 
+/// 20 bytes: position relative to the tile origin, octahedral normal, and material
+/// inputs computed on the CPU (byte 0: landform slope, 0..90° → 0..255).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Vertex {
     pub pos: [f32; 3],
     pub normal: u32,
+    pub material: u32,
+}
+
+/// "Steep" is judged at a fixed landform scale, not at the mesh resolution (which
+/// changes with LOD): relief low-passed at 64 m, sampled on a global 32 m lattice.
+const LANDFORM: i64 = 128; // voxels (32 m)
+const LANDFORM_WL: f64 = 64.0;
+
+fn pack_slope(deg: f64) -> u32 {
+    (deg.clamp(0.0, 90.0) / 90.0 * 255.0).round() as u32
 }
 
 /// Quadtree key: face, level (0 = finest, quad = 1 voxel), tile x/y at that level.
@@ -248,6 +260,39 @@ pub fn build_tile(key: TileKey, edits: &planet::Edits, out: &mut [Vertex]) -> Bu
     let mid = 17 * EXT + 17;
     let center = pos(mid);
 
+    // Landform slope: on coarse tiles the mesh itself is already low-passed at that
+    // scale; finer tiles interpolate a global lattice (identical across tiles).
+    let (x0, _, y0, _) = key.extent();
+    let step = key.step();
+    let face = key.face as usize;
+    let lattice = (step < LANDFORM).then(|| {
+        let t = terrain::terrain();
+        let (li0, lj0) = (x0.div_euclid(LANDFORM), y0.div_euclid(LANDFORM));
+        let (li1, lj1) = (((x0 + 32 * step).min(N)).div_euclid(LANDFORM) + 1, ((y0 + 32 * step).min(N)).div_euclid(LANDFORM) + 1);
+        let w = (li1 - li0 + 1) as usize;
+        let hs: Vec<f64> = (lj0..=lj1)
+            .flat_map(|lj| (li0..=li1).map(move |li| (li, lj)))
+            .map(|(li, lj)| t.height(planet::node_dir(planet::face_to_cube(face, li * LANDFORM, lj * LANDFORM), None), LANDFORM_WL))
+            .collect();
+        (li0, lj0, w, hs)
+    });
+    let slope_at = |a: usize, b: usize, nrm: DVec3, e: usize| -> f64 {
+        match &lattice {
+            None => nrm.dot(n.dir[e]).clamp(-1.0, 1.0).acos().to_degrees(),
+            Some((li0, lj0, w, hs)) => {
+                let (i, j) = ((x0 + a as i64 * step).min(N), (y0 + b as i64 * step).min(N));
+                let (ci, cj) = (i.div_euclid(LANDFORM), j.div_euclid(LANDFORM));
+                let (fx, fy) = ((i - ci * LANDFORM) as f64 / LANDFORM as f64, (j - cj * LANDFORM) as f64 / LANDFORM as f64);
+                let k = ((cj - lj0) as usize) * w + (ci - li0) as usize;
+                let (h00, h10, h01, h11) = (hs[k], hs[k + 1], hs[k + w], hs[k + w + 1]);
+                let cell = LANDFORM as f64 * VOXEL;
+                let gx = ((h10 - h00) * (1.0 - fy) + (h11 - h01) * fy) / cell;
+                let gy = ((h01 - h00) * (1.0 - fx) + (h11 - h10) * fx) / cell;
+                (gx * gx + gy * gy).sqrt().atan().to_degrees()
+            }
+        }
+    };
+
     let mut h = EMPTY;
     let mut quads = [EMPTY; 4];
     for b in 0..GRID_V {
@@ -264,8 +309,11 @@ pub fn build_tile(key: TileKey, edits: &planet::Edits, out: &mut [Vertex]) -> Bu
             let p = pos(e);
             let nrm = (pos(e + 1) - pos(e - 1)).cross(pos(e + EXT) - pos(e - EXT));
             let nrm = if nrm.length_squared() > 1e-30 { nrm.normalize() } else { n.dir[e] };
-            out[b * GRID_V + a] =
-                Vertex { pos: (p - center).as_vec3().to_array(), normal: oct_encode(nrm.as_vec3()) };
+            out[b * GRID_V + a] = Vertex {
+                pos: (p - center).as_vec3().to_array(),
+                normal: oct_encode(nrm.as_vec3()),
+                material: pack_slope(slope_at(a, b, nrm, e)),
+            };
         }
     }
 
@@ -281,7 +329,7 @@ pub fn build_tile(key: TileKey, edits: &planet::Edits, out: &mut [Vertex]) -> Bu
             let e = (b + 1) * EXT + a + 1;
             let ps = pos(e) - n.dir[e] * depth;
             out[GRID_VERTS + s * GRID_V + t] =
-                Vertex { pos: (ps - center).as_vec3().to_array(), normal: out[b * GRID_V + a].normal };
+                Vertex { pos: (ps - center).as_vec3().to_array(), ..out[b * GRID_V + a] };
         }
     }
     BuildInfo { center, h: (h.0 - depth, h.1 + VOXEL), quads }

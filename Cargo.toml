@@ -10,6 +10,7 @@ winit = "0.30"
 glam = "0.29"
 rustc-hash = "2"
 crossbeam-channel = "0.5"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 
 [profile.dev]
 opt-level = 1

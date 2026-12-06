@@ -6,6 +6,7 @@ layout(location = 2) in vec2 vGrid;
 layout(location = 3) flat in ivec3 vOriginFace;
 layout(location = 4) in float vAlt;
 layout(location = 5) in vec3 vUp;
+layout(location = 6) in float vSlope;
 
 layout(push_constant) uniform PC {
     mat4 viewProj;
@@ -37,9 +38,11 @@ void main() {
     vec3 sky = vec3(0.30, 0.45, 0.70);
     col = mix(col, sky, f);
     vec3 h = normalize(l + v);
-    col += vec3(1.0, 0.95, 0.85) * pow(max(dot(n, h), 0.0), 400.0) * 1.2;
+    col += vec3(1.0, 0.95, 0.85) * pow(max(dot(n, h), 0.0), 400.0) * 3.0;
 
     // Opaque offshore, see-through on the first few metres.
     float alpha = clamp(0.45 + 0.55 * (1.0 - exp(-depth / 3.0)) + f, 0.0, 1.0);
+    // Same ACES tone mapping as the terrain.
+    col = clamp((col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14), 0.0, 1.0);
     outColor = vec4(col, alpha);
 }

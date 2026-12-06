@@ -2,6 +2,7 @@
 //! depth (D32F), one multi-draw-indirect call for the whole planet per frame.
 
 use crate::lod::{FRAMES_IN_FLIGHT, TileGpu};
+use crate::materials::Materials;
 use crate::mesh::{self, TILE_VERTS, Vertex};
 use ash::{Device, Entry, Instance, khr, vk};
 use std::ffi::CStr;
@@ -10,7 +11,7 @@ use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::Window;
 
 pub const MAX_DRAWS: usize = 8192;
-pub const ARENA_SLOTS: u32 = 6144; // × 19.5 KB ≈ 117 MB of vertex memory
+pub const ARENA_SLOTS: u32 = 6144; // × 24 KB ≈ 147 MB of vertex memory
 const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
 const FIF: usize = FRAMES_IN_FLIGHT as usize;
 
@@ -22,6 +23,14 @@ pub struct Push {
     pub target: [f32; 4],
     pub params: [f32; 4],
     pub cam_pos: [f32; 4], // xyz camera (planet frame, f32 is enough for colouring), w radius
+}
+
+/// Draw counts per pipeline for one frame.
+#[derive(Clone, Copy)]
+pub struct Draws {
+    pub coarse: u32,
+    pub voxel: u32,
+    pub water: u32,
 }
 
 pub struct Buffer {
@@ -60,6 +69,7 @@ pub struct Gpu {
     pdev: vk::PhysicalDevice,
     device: Device,
     queue: vk::Queue,
+    qfi: u32,
     swapchain_fn: khr::swapchain::Device,
     sc: Swapchain,
     mem_props: vk::PhysicalDeviceMemoryProperties,
@@ -68,12 +78,19 @@ pub struct Gpu {
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     pipeline_water: vk::Pipeline,
+    /// Voxel tiles near the camera: tessellated + displaced (None without the feature).
+    pipeline_tess: Option<vk::Pipeline>,
     frames: Vec<Frame>,
     index_buf: Buffer,
     pub arena: Buffer,
     mdi: bool,
+    anisotropy: Option<f32>,
+    textures: Vec<(vk::Image, vk::DeviceMemory, vk::ImageView)>,
+    sampler: vk::Sampler,
     frame_idx: usize,
     pub needs_resize: bool,
+    /// No vsync (benchmarks): IMMEDIATE / MAILBOX presentation when available.
+    uncapped: bool,
     pub gpu_name: String,
     capture_buf: Option<(Buffer, u64)>,
 }
@@ -84,7 +101,7 @@ fn find_mem(props: &vk::PhysicalDeviceMemoryProperties, bits: u32, flags: vk::Me
 }
 
 impl Gpu {
-    pub fn new(window: &Window) -> Self {
+    pub fn new(window: &Window, materials: &Materials) -> Self {
         unsafe {
             let entry = Entry::load().expect("Vulkan loader not found");
             let display = window.display_handle().unwrap().as_raw();
@@ -126,7 +143,15 @@ impl Gpu {
             let mdi = feats.multi_draw_indirect == vk::TRUE;
 
             let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true);
-            let base = vk::PhysicalDeviceFeatures::default().multi_draw_indirect(mdi);
+            let aniso = feats.sampler_anisotropy == vk::TRUE;
+            let tess = feats.tessellation_shader == vk::TRUE;
+            let wire = feats.fill_mode_non_solid == vk::TRUE && std::env::var_os("TESS_WIRE").is_some();
+            let base = vk::PhysicalDeviceFeatures::default()
+                .multi_draw_indirect(mdi)
+                .sampler_anisotropy(aniso)
+                .tessellation_shader(tess)
+                .fill_mode_non_solid(wire);
+            let anisotropy = aniso.then(|| props.limits.max_sampler_anisotropy.min(16.0));
             let mut f2 = vk::PhysicalDeviceFeatures2::default().features(base).push_next(&mut f13);
             let prio = [1.0f32];
             let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(qfi).queue_priorities(&prio)];
@@ -143,15 +168,31 @@ impl Gpu {
             let mem_props = instance.get_physical_device_memory_properties(pdev);
 
             // Descriptors / pipeline layout.
-            let binding = [vk::DescriptorSetLayoutBinding::default()
-                .binding(0)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::VERTEX)];
+            // 0: per-draw tile records; 1-3: material arrays (albedo, normal, AO/rough/height).
+            let tex = |b: u32| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(b)
+                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::TESSELLATION_EVALUATION)
+            };
+            let binding = [
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::VERTEX),
+                tex(1),
+                tex(2),
+                tex(3),
+            ];
             let dsl = device
                 .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding), None)
                 .unwrap();
-            let pool_sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: FIF as u32 }];
+            let pool_sizes = [
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: FIF as u32 },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 3 * FIF as u32 },
+            ];
             let dpool = device
                 .create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default().max_sets(FIF as u32).pool_sizes(&pool_sizes),
@@ -159,7 +200,7 @@ impl Gpu {
                 )
                 .unwrap();
             let pcr = [vk::PushConstantRange {
-                stage_flags: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                stage_flags: vk::ShaderStageFlags::ALL_GRAPHICS,
                 offset: 0,
                 size: std::mem::size_of::<Push>() as u32,
             }];
@@ -176,6 +217,7 @@ impl Gpu {
                 pdev,
                 device,
                 queue,
+                qfi,
                 swapchain_fn,
                 sc: Swapchain {
                     handle: vk::SwapchainKHR::null(),
@@ -194,12 +236,17 @@ impl Gpu {
                 layout,
                 pipeline: vk::Pipeline::null(),
                 pipeline_water: vk::Pipeline::null(),
+                pipeline_tess: None,
                 frames: vec![],
                 index_buf: Buffer { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut() },
                 arena: Buffer { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut() },
                 mdi,
+                anisotropy,
+                textures: vec![],
+                sampler: vk::Sampler::null(),
                 frame_idx: 0,
                 needs_resize: false,
+                uncapped: std::env::var_os("NO_VSYNC").is_some(),
                 gpu_name,
                 capture_buf: None,
             };
@@ -208,23 +255,43 @@ impl Gpu {
             let coarse_attrs = [
                 vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R32G32B32_SFLOAT, offset: 0 },
                 vk::VertexInputAttributeDescription { location: 1, binding: 0, format: vk::Format::R16G16_SNORM, offset: 12 },
+                vk::VertexInputAttributeDescription { location: 2, binding: 0, format: vk::Format::R8G8B8A8_UNORM, offset: 16 },
             ];
             let vs = include_bytes!(concat!(env!("OUT_DIR"), "/terrain.vert.spv"));
             let stride = std::mem::size_of::<Vertex>() as u32;
             gpu.pipeline = gpu.build_pipeline(
                 vs,
                 include_bytes!(concat!(env!("OUT_DIR"), "/terrain.frag.spv")),
+                None,
                 stride,
                 &coarse_attrs,
                 false,
+                false,
             );
+            // Real displacement on voxel tiles: tessellation control + evaluation stages.
+            if tess {
+                gpu.pipeline_tess = Some(gpu.build_pipeline(
+                    vs,
+                    include_bytes!(concat!(env!("OUT_DIR"), "/terrain.frag.spv")),
+                    Some((
+                        include_bytes!(concat!(env!("OUT_DIR"), "/terrain.tesc.spv")),
+                        include_bytes!(concat!(env!("OUT_DIR"), "/terrain.tese.spv")),
+                    )),
+                    stride,
+                    &coarse_attrs,
+                    false,
+                    wire,
+                ));
+            }
             // Water: same tiles and vertex shader (specialised), blended, no depth write.
             gpu.pipeline_water = gpu.build_pipeline(
                 vs,
                 include_bytes!(concat!(env!("OUT_DIR"), "/water.frag.spv")),
+                None,
                 stride,
                 &coarse_attrs,
                 true,
+                false,
             );
             // Geometry: shared index buffer + vertex slot arena. Host-visible so mesher
             // threads write straight into it; device-local too when the GPU offers it
@@ -234,6 +301,8 @@ impl Gpu {
             std::ptr::copy_nonoverlapping(idx.as_ptr() as *const u8, gpu.index_buf.ptr, idx.len() * 2);
             let arena_size = ARENA_SLOTS as u64 * (TILE_VERTS * std::mem::size_of::<Vertex>()) as u64;
             gpu.arena = gpu.host_buffer(arena_size, vk::BufferUsageFlags::VERTEX_BUFFER);
+            gpu.upload_materials(materials);
+
             for _ in 0..FIF {
                 let pool = gpu
                     .device
@@ -269,17 +338,180 @@ impl Gpu {
                     .allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(dpool).set_layouts(&dsls))
                     .unwrap()[0];
                 let bi = [vk::DescriptorBufferInfo { buffer: tiles.buf, offset: 0, range: vk::WHOLE_SIZE }];
-                gpu.device.update_descriptor_sets(
-                    &[vk::WriteDescriptorSet::default()
-                        .dst_set(desc)
-                        .dst_binding(0)
-                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                        .buffer_info(&bi)],
-                    &[],
-                );
+                let ii: Vec<[vk::DescriptorImageInfo; 1]> = gpu
+                    .textures
+                    .iter()
+                    .map(|t| {
+                        [vk::DescriptorImageInfo {
+                            sampler: gpu.sampler,
+                            image_view: t.2,
+                            image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        }]
+                    })
+                    .collect();
+                let mut writes = vec![vk::WriteDescriptorSet::default()
+                    .dst_set(desc)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&bi)];
+                for (i, info) in ii.iter().enumerate() {
+                    writes.push(
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(desc)
+                            .dst_binding(1 + i as u32)
+                            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                            .image_info(info),
+                    );
+                }
+                gpu.device.update_descriptor_sets(&writes, &[]);
                 gpu.frames.push(Frame { pool, cmd, image_available, fence, tiles, indirect, desc });
             }
             gpu
+        }
+    }
+
+    /// Upload the material arrays: staging copy of all layers, then the full mip chain
+    /// generated on the GPU by successive linear blits.
+    unsafe fn upload_materials(&mut self, m: &Materials) {
+        unsafe {
+            let d = &self.device;
+            let size = m.size;
+            let mips = 32 - size.leading_zeros();
+            let layer_bytes = (size * size * 4) as usize;
+            let total = layer_bytes * m.layers as usize;
+            let staging = self.host_buffer(total as u64, vk::BufferUsageFlags::TRANSFER_SRC);
+            let pool = d
+                .create_command_pool(
+                    &vk::CommandPoolCreateInfo::default()
+                        .queue_family_index(self.qfi)
+                        .flags(vk::CommandPoolCreateFlags::TRANSIENT),
+                    None,
+                )
+                .unwrap();
+            let maps: [(&[u8], vk::Format); 3] = [
+                (&m.albedo, vk::Format::R8G8B8A8_SRGB),
+                (&m.normal, vk::Format::R8G8B8A8_UNORM),
+                (&m.orh, vk::Format::R8G8B8A8_UNORM),
+            ];
+            for (data, format) in maps {
+                let image = d
+                    .create_image(
+                        &vk::ImageCreateInfo::default()
+                            .image_type(vk::ImageType::TYPE_2D)
+                            .format(format)
+                            .extent(vk::Extent3D { width: size, height: size, depth: 1 })
+                            .mip_levels(mips)
+                            .array_layers(m.layers)
+                            .samples(vk::SampleCountFlags::TYPE_1)
+                            .tiling(vk::ImageTiling::OPTIMAL)
+                            .usage(
+                                vk::ImageUsageFlags::TRANSFER_SRC
+                                    | vk::ImageUsageFlags::TRANSFER_DST
+                                    | vk::ImageUsageFlags::SAMPLED,
+                            ),
+                        None,
+                    )
+                    .unwrap();
+                let req = d.get_image_memory_requirements(image);
+                let t = find_mem(&self.mem_props, req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                    .or_else(|| find_mem(&self.mem_props, req.memory_type_bits, vk::MemoryPropertyFlags::empty()))
+                    .unwrap();
+                let mem = d
+                    .allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(t), None)
+                    .unwrap();
+                d.bind_image_memory(image, mem, 0).unwrap();
+                std::ptr::copy_nonoverlapping(data.as_ptr(), staging.ptr, total);
+
+                let cmd = d
+                    .allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1))
+                    .unwrap()[0];
+                d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
+                    .unwrap();
+                let range = |mip: u32, count: u32| vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: mip,
+                    level_count: count,
+                    base_array_layer: 0,
+                    layer_count: m.layers,
+                };
+                let barrier = |mip: u32, count: u32, old, new, ss, sa, ds, da| {
+                    let b = [vk::ImageMemoryBarrier2::default()
+                        .src_stage_mask(ss)
+                        .src_access_mask(sa)
+                        .dst_stage_mask(ds)
+                        .dst_access_mask(da)
+                        .old_layout(old)
+                        .new_layout(new)
+                        .image(image)
+                        .subresource_range(range(mip, count))];
+                    d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&b));
+                };
+                use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
+                barrier(0, mips, L::UNDEFINED, L::TRANSFER_DST_OPTIMAL, S::NONE, A::NONE, S::COPY, A::TRANSFER_WRITE);
+                let regions: Vec<_> = (0..m.layers)
+                    .map(|l| {
+                        vk::BufferImageCopy::default()
+                            .buffer_offset((l as usize * layer_bytes) as u64)
+                            .image_subresource(vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                mip_level: 0,
+                                base_array_layer: l,
+                                layer_count: 1,
+                            })
+                            .image_extent(vk::Extent3D { width: size, height: size, depth: 1 })
+                    })
+                    .collect();
+                d.cmd_copy_buffer_to_image(cmd, staging.buf, image, L::TRANSFER_DST_OPTIMAL, &regions);
+                for mip in 1..mips {
+                    barrier(mip - 1, 1, L::TRANSFER_DST_OPTIMAL, L::TRANSFER_SRC_OPTIMAL, S::BLIT | S::COPY, A::TRANSFER_WRITE, S::BLIT, A::TRANSFER_READ);
+                    let (s0, s1) = ((size >> (mip - 1)).max(1) as i32, (size >> mip).max(1) as i32);
+                    let layers = |mip| vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: mip,
+                        base_array_layer: 0,
+                        layer_count: m.layers,
+                    };
+                    let blit = vk::ImageBlit::default()
+                        .src_subresource(layers(mip - 1))
+                        .src_offsets([vk::Offset3D::default(), vk::Offset3D { x: s0, y: s0, z: 1 }])
+                        .dst_subresource(layers(mip))
+                        .dst_offsets([vk::Offset3D::default(), vk::Offset3D { x: s1, y: s1, z: 1 }]);
+                    d.cmd_blit_image(cmd, image, L::TRANSFER_SRC_OPTIMAL, image, L::TRANSFER_DST_OPTIMAL, &[blit], vk::Filter::LINEAR);
+                }
+                barrier(mips - 1, 1, L::TRANSFER_DST_OPTIMAL, L::TRANSFER_SRC_OPTIMAL, S::BLIT | S::COPY, A::TRANSFER_WRITE, S::FRAGMENT_SHADER, A::SHADER_READ);
+                barrier(0, mips, L::TRANSFER_SRC_OPTIMAL, L::SHADER_READ_ONLY_OPTIMAL, S::BLIT, A::TRANSFER_READ, S::FRAGMENT_SHADER, A::SHADER_READ);
+                d.end_command_buffer(cmd).unwrap();
+                let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
+                d.queue_submit2(self.queue, &[vk::SubmitInfo2::default().command_buffer_infos(&cbs)], vk::Fence::null()).unwrap();
+                d.queue_wait_idle(self.queue).unwrap();
+                d.reset_command_pool(pool, vk::CommandPoolResetFlags::empty()).unwrap();
+
+                let view = d
+                    .create_image_view(
+                        &vk::ImageViewCreateInfo::default()
+                            .image(image)
+                            .view_type(vk::ImageViewType::TYPE_2D_ARRAY)
+                            .format(format)
+                            .subresource_range(range(0, mips)),
+                        None,
+                    )
+                    .unwrap();
+                self.textures.push((image, mem, view));
+            }
+            d.destroy_command_pool(pool, None);
+            self.destroy_buffer(&staging);
+            let mut si = vk::SamplerCreateInfo::default()
+                .mag_filter(vk::Filter::LINEAR)
+                .min_filter(vk::Filter::LINEAR)
+                .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+                .address_mode_u(vk::SamplerAddressMode::REPEAT)
+                .address_mode_v(vk::SamplerAddressMode::REPEAT)
+                .address_mode_w(vk::SamplerAddressMode::REPEAT)
+                .max_lod(vk::LOD_CLAMP_NONE);
+            if let Some(a) = self.anisotropy {
+                si = si.anisotropy_enable(true).max_anisotropy(a);
+            }
+            self.sampler = self.device.create_sampler(&si, None).unwrap();
         }
     }
 
@@ -343,6 +575,11 @@ impl Gpu {
             if caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
                 usage |= vk::ImageUsageFlags::TRANSFER_SRC;
             }
+            let modes = self.surface_fn.get_physical_device_surface_present_modes(self.pdev, self.surface).unwrap_or_default();
+            let present = [vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX]
+                .into_iter()
+                .find(|m| self.uncapped && modes.contains(m))
+                .unwrap_or(vk::PresentModeKHR::FIFO);
             let old = self.sc.handle;
             let ci = vk::SwapchainCreateInfoKHR::default()
                 .surface(self.surface)
@@ -355,7 +592,7 @@ impl Gpu {
                 .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
                 .pre_transform(caps.current_transform)
                 .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
-                .present_mode(vk::PresentModeKHR::FIFO)
+                .present_mode(present)
                 .clipped(true)
                 .old_swapchain(old);
             let handle = self.swapchain_fn.create_swapchain(&ci, None).unwrap();
@@ -466,9 +703,11 @@ impl Gpu {
         &self,
         vs_bytes: &[u8],
         fs_bytes: &[u8],
+        tess: Option<(&[u8], &[u8])>,
         stride: u32,
         attrs: &[vk::VertexInputAttributeDescription],
         water: bool,
+        wire: bool,
     ) -> vk::Pipeline {
         unsafe {
             let load = |bytes: &[u8]| {
@@ -480,7 +719,8 @@ impl Gpu {
             let spec_data = (water as u32).to_ne_bytes();
             let spec_map = [vk::SpecializationMapEntry { constant_id: 0, offset: 0, size: 4 }];
             let spec = vk::SpecializationInfo::default().map_entries(&spec_map).data(&spec_data);
-            let stages = [
+            let mut modules = vec![vs, fs];
+            let mut stages = vec![
                 vk::PipelineShaderStageCreateInfo::default()
                     .stage(vk::ShaderStageFlags::VERTEX)
                     .module(vs)
@@ -488,6 +728,22 @@ impl Gpu {
                     .specialization_info(&spec),
                 vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fs).name(c"main"),
             ];
+            if let Some((tc, te)) = tess {
+                let (tc, te) = (load(tc), load(te));
+                modules.extend([tc, te]);
+                stages.push(
+                    vk::PipelineShaderStageCreateInfo::default()
+                        .stage(vk::ShaderStageFlags::TESSELLATION_CONTROL)
+                        .module(tc)
+                        .name(c"main"),
+                );
+                stages.push(
+                    vk::PipelineShaderStageCreateInfo::default()
+                        .stage(vk::ShaderStageFlags::TESSELLATION_EVALUATION)
+                        .module(te)
+                        .name(c"main"),
+                );
+            }
             let bindings = [vk::VertexInputBindingDescription {
                 binding: 0,
                 stride,
@@ -496,11 +752,18 @@ impl Gpu {
             let vi = vk::PipelineVertexInputStateCreateInfo::default()
                 .vertex_binding_descriptions(&bindings)
                 .vertex_attribute_descriptions(attrs);
-            let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            // The shared triangle index buffer doubles as 3-point patches.
+            let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(if tess.is_some() {
+                vk::PrimitiveTopology::PATCH_LIST
+            } else {
+                vk::PrimitiveTopology::TRIANGLE_LIST
+            });
+            let ts = vk::PipelineTessellationStateCreateInfo::default().patch_control_points(3);
             let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
             let rs = vk::PipelineRasterizationStateCreateInfo::default()
-                .polygon_mode(vk::PolygonMode::FILL)
-                .cull_mode(if water { vk::CullModeFlags::NONE } else { vk::CullModeFlags::BACK })
+                .polygon_mode(if wire { vk::PolygonMode::LINE } else { vk::PolygonMode::FILL })
+                // Water is seen from below too; displaced micro-triangles can face away.
+                .cull_mode(if water || tess.is_some() { vk::CullModeFlags::NONE } else { vk::CullModeFlags::BACK })
                 .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
                 .line_width(1.0);
             let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
@@ -524,7 +787,7 @@ impl Gpu {
             let mut rendering = vk::PipelineRenderingCreateInfo::default()
                 .color_attachment_formats(&cfmt)
                 .depth_attachment_format(DEPTH_FORMAT);
-            let ci = vk::GraphicsPipelineCreateInfo::default()
+            let mut ci = vk::GraphicsPipelineCreateInfo::default()
                 .stages(&stages)
                 .vertex_input_state(&vi)
                 .input_assembly_state(&ia)
@@ -536,13 +799,17 @@ impl Gpu {
                 .dynamic_state(&dy)
                 .layout(self.layout)
                 .push_next(&mut rendering);
+            if tess.is_some() {
+                ci = ci.tessellation_state(&ts);
+            }
             let pipeline = self
                 .device
                 .create_graphics_pipelines(vk::PipelineCache::null(), &[ci], None)
                 .map_err(|e| e.1)
                 .unwrap()[0];
-            self.device.destroy_shader_module(vs, None);
-            self.device.destroy_shader_module(fs, None);
+            for m in modules {
+                self.device.destroy_shader_module(m, None);
+            }
             pipeline
         }
     }
@@ -553,10 +820,11 @@ impl Gpu {
         unsafe { self.device.wait_for_fences(&[f.fence], true, u64::MAX).unwrap() };
     }
 
-    /// Per-draw records + indirect commands: terrain draws, then the water draws (a
-    /// subset of the same tiles). Returns (terrain, water) draw counts.
-    pub fn upload(&mut self, tiles: &[TileGpu], slots: &[u32], water: &[u32]) -> (u32, u32) {
+    /// Per-draw records + indirect commands: coarse tiles, voxel tiles (tessellated),
+    /// then the water draws (a subset of the same tiles).
+    pub fn upload(&mut self, tiles: &[TileGpu], slots: &[u32], water: &[u32], n_coarse: usize) -> Draws {
         let n = tiles.len().min(MAX_DRAWS);
+        let n_coarse = n_coarse.min(n);
         let f = &self.frames[self.frame_idx];
         let cmd = |i: usize| vk::DrawIndexedIndirectCommand {
             index_count: mesh::tile_indices_len(),
@@ -577,11 +845,11 @@ impl Gpu {
                 w += 1;
             }
         }
-        (n as u32, w as u32)
+        Draws { coarse: n_coarse as u32, voxel: (n - n_coarse) as u32, water: w as u32 }
     }
 
     /// Record, submit and present. Returns the path written if a capture was taken.
-    pub fn end_frame(&mut self, push: &Push, draws: (u32, u32), capture: Option<&Path>) -> Option<PathBuf> {
+    pub fn end_frame(&mut self, push: &Push, draws: Draws, capture: Option<&Path>) -> Option<PathBuf> {
         if self.needs_resize {
             return None;
         }
@@ -670,7 +938,12 @@ impl Gpu {
             // The whole planet in one indirect draw, then the water in a second one.
             let stride = std::mem::size_of::<vk::DrawIndexedIndirectCommand>() as u32;
             let bytes = std::slice::from_raw_parts(push as *const Push as *const u8, std::mem::size_of::<Push>());
-            for (pipe, first, count) in [(self.pipeline, 0, draws.0), (self.pipeline_water, draws.0, draws.1)] {
+            let n = draws.coarse + draws.voxel;
+            for (pipe, first, count) in [
+                (self.pipeline, 0, draws.coarse),
+                (self.pipeline_tess.unwrap_or(self.pipeline), draws.coarse, draws.voxel),
+                (self.pipeline_water, n, draws.water),
+            ] {
                 if count == 0 {
                     continue;
                 }
@@ -678,7 +951,7 @@ impl Gpu {
                 d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[desc], &[]);
                 d.cmd_bind_vertex_buffers(cmd, 0, &[self.arena.buf], &[0]);
                 d.cmd_bind_index_buffer(cmd, self.index_buf.buf, 0, vk::IndexType::UINT16);
-                d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, bytes);
+                d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::ALL_GRAPHICS, 0, bytes);
                 let base = (first * stride) as u64;
                 if self.mdi {
                     d.cmd_draw_indexed_indirect(cmd, indirect, base, count, stride);
@@ -831,6 +1104,12 @@ impl Drop for Gpu {
                 self.destroy_buffer(&f.tiles);
                 self.destroy_buffer(&f.indirect);
             }
+            for &(img, mem, view) in &self.textures {
+                self.device.destroy_image_view(view, None);
+                self.device.destroy_image(img, None);
+                self.device.free_memory(mem, None);
+            }
+            self.device.destroy_sampler(self.sampler, None);
             if let Some((b, _)) = &self.capture_buf {
                 self.destroy_buffer(b);
             }
@@ -838,6 +1117,9 @@ impl Drop for Gpu {
             self.destroy_buffer(&self.arena);
             self.device.destroy_pipeline(self.pipeline, None);
             self.device.destroy_pipeline(self.pipeline_water, None);
+            if let Some(p) = self.pipeline_tess {
+                self.device.destroy_pipeline(p, None);
+            }
 
             self.device.destroy_pipeline_layout(self.layout, None);
             self.device.destroy_descriptor_pool(self.dpool, None);

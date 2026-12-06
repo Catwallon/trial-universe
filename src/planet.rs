@@ -1,7 +1,7 @@
 //! Planet geometry: cube-sphere voxel lattice + sparse deformable corners.
 //!
-//! Scale: 1/100 Earth -> R = 63 710 m. Voxels of 2.5 mm.
-//! Surface voxels ≈ 8e15, volume voxels ≈ 7e22: nothing can be stored explicitly.
+//! Scale: 1/100 Earth -> R = 63 710 m. Voxels of 25 cm.
+//! Surface voxels ≈ 8e11, volume voxels ≈ 7e19: nothing can be stored explicitly.
 //! The undeformed sphere is therefore *implicit* (an analytic function of the lattice
 //! indices) and only corners that were moved are stored, sparsely.
 //!
@@ -18,9 +18,9 @@ use std::f64::consts::FRAC_PI_4;
 
 pub const EARTH_RADIUS_M: f64 = 6_371_000.0;
 pub const RADIUS: f64 = EARTH_RADIUS_M / 100.0; // 63 710 m
-pub const VOXEL: f64 = 0.0025; // 2.5 mm
-/// Cells per cube-face edge: a quarter great circle / 2.5 mm.
-pub const N: i64 = 40_030_174;
+pub const VOXEL: f64 = 0.25; // 25 cm
+/// Cells per cube-face edge: a quarter great circle / 25 cm.
+pub const N: i64 = 400_302;
 pub const NF: f64 = N as f64;
 
 /// A voxel may stretch to 1.5× its size. Every corner may travel ±0.25 cell on each
@@ -28,7 +28,7 @@ pub const NF: f64 = N as f64;
 /// guaranteed locally, without any constraint solver.
 pub const MAX_STRETCH: f64 = 1.5;
 pub const CORNER_TRAVEL: f64 = (MAX_STRETCH - 1.0) / 2.0;
-/// Corner offsets are quantised to i8: 127 steps = 0.25 cell (≈ 4.9 µm resolution).
+/// Corner offsets are quantised to i8: 127 steps = 0.25 cell (≈ 0.5 mm resolution).
 pub const Q: f64 = CORNER_TRAVEL / 127.0;
 
 /// Face frame: normal axis `n` (sign `n_pos`), tangent axes `u`,`v` with u × v = outward
@@ -238,9 +238,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn voxel_size_is_2_5_mm() {
+    fn voxel_size_is_25_cm() {
         let arc = std::f64::consts::FRAC_PI_2 * RADIUS;
-        assert!((arc / NF - VOXEL).abs() < 1e-7);
+        assert!((arc / NF - VOXEL).abs() < 1e-5);
     }
 
     #[test]
@@ -258,7 +258,7 @@ mod tests {
     #[test]
     fn seams_share_nodes_and_positions() {
         // Walk across the +Z / +X edge: node (N, j) on +Z face must be node (?, ?) on +X.
-        let j = 12_345_678;
+        let j = N / 3;
         let a = face_to_cube(4, N, j); // +Z: u = X, v = Y
         let b = face_to_cube(0, j, N); // +X: u = Y, v = Z
         assert_eq!(a, b);

@@ -1,10 +1,12 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
 // Shared by the terrain and water pipelines (specialization constant WATER).
 
 layout(constant_id = 0) const bool WATER = false;
 
 layout(location = 0) in vec3 inPos;      // relative to tile origin
 layout(location = 1) in vec2 inNormalOct; // snorm16x2 octahedral
+layout(location = 2) in vec4 inMaterial;  // x: landform slope / 90°
 
 struct Tile {
     vec4 offsetStep;      // xyz: tile origin - camera, w: voxels per quad
@@ -28,6 +30,11 @@ layout(location = 2) out vec2 vGrid;
 layout(location = 3) flat out ivec3 vOriginFace;
 layout(location = 4) out float vAlt; // terrain altitude (m); under water: depth = sea - vAlt
 layout(location = 5) out vec3 vUp;
+layout(location = 6) out float vSlope; // landform slope (degrees)
+layout(location = 7) out float vSkirt; // 1 on skirt bottoms (crack fillers)
+layout(location = 8) out float vArid;  // desert field (varies over ~20 km: per vertex is plenty)
+
+#include "common.glsl"
 
 const int GRID_V = 33;
 const int GRID_VERTS = GRID_V * GRID_V;
@@ -74,5 +81,8 @@ void main() {
     vOriginFace = t.originFaceBase.xyz;
     vAlt = alt;
     vUp = up;
+    vSlope = inMaterial.x * 90.0;
+    vSkirt = local < GRID_VERTS ? 0.0 : 1.0;
+    vArid = WATER ? 0.0 : aridity(up);
     gl_Position = pc.viewProj * vec4(rel, 1.0);
 }

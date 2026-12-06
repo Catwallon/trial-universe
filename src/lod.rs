@@ -21,6 +21,8 @@ use std::sync::{Arc, RwLock};
 pub const FRAMES_IN_FLIGHT: u64 = 2;
 /// Regions with moved corners refine until one voxel is bigger than this on screen.
 pub const EDIT_VOXEL_PX: f64 = 2.0;
+/// Voxel tiles closer than this get the tessellated (displaced) pipeline.
+pub const DISPLACE_RANGE: f64 = 12.0;
 
 /// Per-draw data read by the vertex shader (std430, 64 bytes).
 #[repr(C)]
@@ -374,7 +376,7 @@ impl Lod {
             && (err > self.threshold_px || (err / key.step() as f64 > EDIT_VOXEL_PX && self.edited.contains(&key)))
     }
 
-    fn visit(&mut self, ctx: &Ctx, key: TileKey, out: &mut Vec<(TileKey, Ready, f64)>) {
+    fn visit(&mut self, ctx: &Ctx, key: TileKey, out: &mut Vec<(TileKey, Ready, f64, bool)>) {
         let b = self.entry(key).bounds;
         if !Self::visible(ctx, b) {
             return;
@@ -404,7 +406,8 @@ impl Lod {
         }
         if ready {
             let e = &self.tiles[&key];
-            out.push((key, e.ready.unwrap(), e.h.0));
+            let near = key.level == 0 && (e.bounds.0 - ctx.pos).length() - e.bounds.1 < DISPLACE_RANGE;
+            out.push((key, e.ready.unwrap(), e.h.0, near));
         }
     }
 
@@ -437,9 +440,11 @@ impl Lod {
         self.requests.clear();
     }
 
-    /// Select, request and emit the tiles to draw this frame, plus the subset (indices
-    /// into `out_gpu`) that reaches below sea level and needs a water draw.
-    pub fn update(&mut self, v: &View, out_gpu: &mut Vec<TileGpu>, out_slots: &mut Vec<u32>, out_water: &mut Vec<u32>) {
+    /// Select, request and emit the tiles to draw this frame (plain tiles first, then
+    /// the voxel tiles near enough to be tessellated and displaced), plus the subset
+    /// (indices into `out_gpu`) that reaches below sea level and needs a water draw.
+    /// Returns the number of plain draws.
+    pub fn update(&mut self, v: &View, out_gpu: &mut Vec<TileGpu>, out_slots: &mut Vec<u32>, out_water: &mut Vec<u32>) -> usize {
         self.frame += 1;
         self.collect_done();
         self.pool.recycle(self.frame);
@@ -472,11 +477,13 @@ impl Lod {
         }
         self.dispatch();
 
+        draws.sort_unstable_by_key(|d| d.3);
+        let n_coarse = draws.iter().filter(|d| !d.3).count();
         out_gpu.clear();
         out_slots.clear();
         out_water.clear();
         let mut finest = ROOT_LEVEL;
-        for (key, r, h_min) in draws {
+        for (key, r, h_min, _) in draws {
             finest = finest.min(key.level);
             if h_min < self.sea_level {
                 out_water.push(out_gpu.len() as u32);
@@ -508,6 +515,7 @@ impl Lod {
             }
             eprintln!("levels: {:?}", &h[..=ROOT_LEVEL as usize]);
         }
+        n_coarse
     }
 
     pub fn idle(&self) -> bool {

@@ -2,7 +2,8 @@ use std::process::Command;
 
 fn main() {
     let out = std::env::var("OUT_DIR").unwrap();
-    for name in ["terrain.vert", "terrain.frag", "water.frag"] {
+    println!("cargo:rerun-if-changed=shaders/common.glsl");
+    for name in ["terrain.vert", "terrain.tesc", "terrain.tese", "terrain.frag", "water.frag"] {
         let src = format!("shaders/{name}");
         println!("cargo:rerun-if-changed={src}");
         let status = Command::new("glslc")

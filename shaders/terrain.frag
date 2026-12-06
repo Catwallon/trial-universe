@@ -1,4 +1,8 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
+// Terrain shading: one PBR material per voxel (grass, sand, rock, snow), real-scale
+// CC0 textures (ambientCG), height-map self-shadowing up close (the relief itself is
+// real geometry, displaced by the tessellation stage), GGX lighting, ACES tone mapping.
 
 layout(location = 0) in vec3 vRel;
 layout(location = 1) in vec3 vNormal;
@@ -6,96 +10,181 @@ layout(location = 2) in vec2 vGrid;
 layout(location = 3) flat in ivec3 vOriginFace;
 layout(location = 4) in float vAlt;
 layout(location = 5) in vec3 vUp;
+layout(location = 6) in float vSlope;
+layout(location = 8) in float vArid;
 
 layout(push_constant) uniform PC {
     mat4 viewProj;
     vec4 sunDir;
     vec4 target;
-    vec4 params;
+    vec4 params; // xy: viewport, z: grid mode (0 off, 1 voxels, 2 voxels + blocks), w: sea level
     vec4 camPos;
 } pc;
 
+layout(set = 0, binding = 1) uniform sampler2DArray texAlbedo;
+layout(set = 0, binding = 2) uniform sampler2DArray texNormal;
+layout(set = 0, binding = 3) uniform sampler2DArray texOrh; // AO, roughness, height
+
 layout(location = 0) out vec4 outColor;
 
-uvec3 pcg3d(uvec3 v) {
-    v = v * 1664525u + 1013904223u;
-    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
-    v ^= v >> 16u;
-    v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y;
-    return v;
+#include "common.glsl"
+
+// Roughness floor: vegetation and sand are never glossy, wet-looking rock is.
+const float ROUGH_MIN[4] = float[](0.75, 0.6, 0.35, 0.3);
+const vec3 SUN = vec3(1.0, 0.96, 0.90) * 2.0;
+const vec3 SKY = vec3(0.32, 0.45, 0.68) * 0.7;
+const vec3 BOUNCE = vec3(0.16, 0.13, 0.10) * 0.6;
+
+float heightAt(int m, vec2 uv, vec2 dx, vec2 dy) {
+    return textureGrad(texOrh, vec3(uv, m), dx, dy).b;
+}
+// Soft self-shadowing: march through the height map toward the sun (catches the
+// shadows of relief finer than the tessellation).
+float selfShadow(int m, vec2 uv, float depth, vec3 l, vec2 dx, vec2 dy) {
+    if (l.z <= 0.0) return 0.0;
+    const int N = 6;
+    float depthUV = DISP[m] / (float(PERIOD[m]) * VOXEL_M);
+    vec2 dUV = l.xy / max(l.z, 0.1) * depthUV * depth / float(N);
+    float layer = depth, s = 1.0;
+    for (int i = 1; i <= N; i++) {
+        uv += dUV;
+        layer -= depth / float(N);
+        float d = 1.0 - heightAt(m, uv, dx, dy);
+        s = min(s, 1.0 - clamp((layer - d) * 8.0 * (1.0 - float(i) / float(N + 1)), 0.0, 1.0));
+    }
+    return s;
 }
 
-// Analytic, screen-space anti-aliased grid lines at integer coordinates of g, faded
-// out when cells get smaller than a few pixels (no moiré, no sub-pixel borders).
-float gridLines(vec2 g, float widthPx) {
-    vec2 fw = max(fwidth(g), vec2(1e-7));
+// ---------------------------------------------------------------- lighting
+vec3 aces(vec3 x) {
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+float gridLines(vec2 g, vec2 fw, float widthPx) {
+    fw = max(fw, vec2(1e-7));
     vec2 d = abs(fract(g + 0.5) - 0.5) / fw;
-    float dist = min(d.x, d.y);
-    float line = 1.0 - smoothstep(widthPx * 0.5 - 0.5, widthPx * 0.5 + 0.5, dist);
-    float fade = 1.0 - smoothstep(0.08, 0.3, max(fw.x, fw.y));
-    return line * fade;
-}
-
-// Ground colour from altitude (m) and slope (0 = flat, 1 = vertical).
-vec3 groundColor(float h, float slope) {
-    // Linear-space albedos (the swapchain is sRGB).
-    vec3 deep  = vec3(0.035, 0.050, 0.075);
-    vec3 shelf = vec3(0.090, 0.105, 0.115);
-    vec3 sand  = vec3(0.380, 0.310, 0.190);
-    vec3 grass = vec3(0.055, 0.105, 0.030);
-    vec3 dry   = vec3(0.190, 0.160, 0.080);
-    vec3 rock  = vec3(0.150, 0.135, 0.120);
-    vec3 snow  = vec3(0.800, 0.820, 0.860);
-    vec3 c = mix(deep, shelf, smoothstep(-3000.0, -200.0, h));
-    c = mix(c, sand, smoothstep(-60.0, -5.0, h));
-    c = mix(c, grass, smoothstep(15.0, 60.0, h));
-    c = mix(c, dry, smoothstep(900.0, 1800.0, h));
-    c = mix(c, rock, smoothstep(1800.0, 2800.0, h));
-    c = mix(c, rock, smoothstep(0.30, 0.55, slope));
-    c = mix(c, snow, smoothstep(3400.0, 3900.0, h) * (1.0 - smoothstep(0.45, 0.7, slope)));
-    return c;
+    float line = 1.0 - smoothstep(widthPx * 0.5 - 0.5, widthPx * 0.5 + 0.5, min(d.x, d.y));
+    return line * (1.0 - smoothstep(0.08, 0.3, max(fw.x, fw.y)));
 }
 
 void main() {
-    vec3 n = normalize(vNormal);
-    float ndl = max(dot(n, pc.sunDir.xyz), 0.0);
-    float slope = 1.0 - clamp(dot(n, normalize(vUp)), 0.0, 1.0);
+    vec3 N = normalize(vNormal);
+    vec3 up = normalize(vUp);
+    vec3 V = normalize(-vRel);
+    vec3 L = pc.sunDir.xyz;
+    float dist = length(vRel);
+    float sea = pc.params.w;
 
     vec2 g = vGrid;
-    vec2 fw = fwidth(g);
-    float detail = 1.0 - smoothstep(0.1, 0.5, max(fw.x, fw.y));
+    vec2 gx = dFdxFine(g), gy = dFdyFine(g);
+    float vpp = max(length(gx), length(gy)); // voxels per pixel
 
-    // Per-voxel tint (exact integer voxel id, stable at any distance).
+    // --- material: one per voxel. Classification inputs are taken at the voxel
+    // centre, extrapolated from screen-space derivatives (exact within a triangle),
+    // so every fragment of a voxel agrees.
+    vec4 t = vec4(vAlt - sea, vSlope, abs(dot(up, POLE)), vArid);
+    float cliff = 1.0 - clamp(dot(N, up), 0.0, 1.0);
+    float det = gx.x * gy.y - gx.y * gy.x;
+    vec2 dc = floor(g) + 0.5 - g;
+    vec2 s = abs(det) > 1e-12 ? vec2(dc.x * gy.y - dc.y * gy.x, gx.x * dc.y - gx.y * dc.x) / det : vec2(0.0);
+    if (dot(s, s) > 1e5) s = vec2(0.0);
+    vec4 tc = t + dFdxFine(t) * s.x + dFdyFine(t) * s.y;
+    float cliffc = cliff + dFdxFine(cliff) * s.x + dFdyFine(cliff) * s.y;
     ivec2 cell = ivec2(floor(g)) + vOriginFace.xy;
-    uint h = pcg3d(uvec3(uvec2(cell), uint(vOriginFace.z))).x;
-    float hv = float(h & 0xffffu) / 65535.0;
-    vec3 base = groundColor(vAlt, slope);
-    base *= mix(1.0, 0.86 + 0.28 * hv, detail);
+    uvec3 h = pcg3d(uvec3(uvec2(cell), uint(vOriginFace.z)));
+    float jitter = float(h.x & 0xffffu) / 32767.5 - 1.0;
+    int m0 = classify(tc, cliffc, jitter);
+    // Hard per-voxel choice while voxels are visible, smooth blend once sub-pixel.
+    float hard = 1.0 - smoothstep(0.6, 1.5, vpp);
+    vec4 onehot = vec4(m0 == GRASS, m0 == SAND, m0 == ROCK, m0 == SNOW);
+    vec4 w = mix(smoothWeights(t, cliff), onehot, hard);
 
-    // Sun + sky (hemispheric) ambient, so walls and shaded slopes stay readable.
-    float sky = 0.5 + 0.5 * dot(n, normalize(vUp));
-    vec3 col = base * (2.2 * ndl + mix(0.12, 0.35, sky));
+    // --- tangent frame from the lattice coordinates (no stored tangents).
+    vec3 dp1 = dFdx(vRel), dp2 = dFdy(vRel);
+    vec3 dp2perp = cross(dp2, N), dp1perp = cross(N, dp1);
+    vec3 T = dp2perp * gx.x + dp1perp * gy.x;
+    vec3 B = dp2perp * gx.y + dp1perp * gy.y;
+    float im = inversesqrt(max(max(dot(T, T), dot(B, B)), 1e-30));
+    mat3 TBN = mat3(T * im, B * im, N);
+    vec3 lts = normalize(transpose(TBN) * L);
 
+    // --- sample materials (height-map self-shadow on the dominant one, up close).
+    int dom = 0;
+    for (int m = 1; m < 4; m++) {
+        if (w[m] > w[dom]) dom = m;
+    }
+    // Keep the two dominant materials only (≤ 6 texture fetches per pixel).
+    int second = dom == 0 ? 1 : 0;
+    for (int m = 0; m < 4; m++) {
+        if (m != dom && w[m] > w[second]) second = m;
+    }
+    for (int m = 0; m < 4; m++) {
+        if (m != dom && m != second) w[m] = 0.0;
+    }
+    w /= max(w[dom] + w[second], 1e-4);
+    float shadowW = 1.0 - smoothstep(6.0, 15.0, dist);
+    vec3 albedo = vec3(0.0), nts = vec3(0.0);
+    float ao = 0.0, rough = 0.0, shadow = 1.0;
+    for (int m = 0; m < 4; m++) {
+        if (w[m] < 0.002) continue;
+        float P = float(PERIOD[m]);
+        vec2 uv = matUV(m, vOriginFace.xy, g), dx = gx / P, dy = gy / P;
+        if (m == dom && shadowW > 0.0) {
+            float depth = 1.0 - heightAt(m, uv, dx, dy);
+            shadow = mix(1.0, selfShadow(m, uv, depth, lts, dx, dy), shadowW);
+        }
+        vec3 a = textureGrad(texAlbedo, vec3(uv, m), dx, dy).rgb;
+        vec3 n = textureGrad(texNormal, vec3(uv, m), dx, dy).xyz * 2.0 - 1.0;
+        n.y = -n.y; // OpenGL-convention normal map, Vulkan (top-left) texture origin
+        vec4 o = textureGrad(texOrh, vec3(uv, m), dx, dy);
+        albedo += a * w[m];
+        nts += n * w[m];
+        ao += o.r * w[m];
+        rough += max(o.g, ROUGH_MIN[m]) * w[m];
+    }
+    vec3 Nw = normalize(TBN * normalize(nts));
+
+    // --- GGX + Lambert, sun + sky.
+    float ndl = max(dot(Nw, L), 0.0) * smoothstep(-0.05, 0.05, dot(N, L));
+    float ndv = max(dot(Nw, V), 1e-4);
+    vec3 H = normalize(V + L);
+    float ndh = max(dot(Nw, H), 0.0);
+    // Geometric specular anti-aliasing: widen the lobe by the normal's variance over
+    // the pixel footprint (kills sparkle from minified normal maps).
+    vec3 dnx = dFdx(Nw), dny = dFdy(Nw);
+    float a2 = max(rough * rough, 0.02);
+    a2 = min(a2 * a2 + min(2.0 * (dot(dnx, dnx) + dot(dny, dny)), 0.18), 1.0);
+    float D = a2 / (3.14159 * pow(ndh * ndh * (a2 - 1.0) + 1.0, 2.0));
+    float k = (rough + 1.0) * (rough + 1.0) / 8.0;
+    float G = ndv / (ndv * (1.0 - k) + k) * ndl / (ndl * (1.0 - k) + k);
+    float F = 0.04 + 0.96 * pow(1.0 - max(dot(H, V), 0.0), 5.0);
+    float spec = D * G * F / max(4.0 * ndv * ndl, 1e-4);
+    vec3 direct = (albedo * (1.0 - F) + spec) * SUN * ndl * shadow;
+    vec3 ambient = albedo * mix(BOUNCE, SKY, dot(Nw, up) * 0.5 + 0.5) * ao;
+    vec3 col = direct + ambient;
+
+    // --- voxel borders (G cycles: off / voxels / voxels + 32 & 1024 blocks).
     if (pc.params.z > 0.5) {
-        // Voxel borders, 32-voxel blocks (orange) and 1024-voxel blocks (cyan).
-        float l1 = gridLines(g, 1.25);
-        float l32 = gridLines(g / 32.0, 1.6);
-        // Tile origins are multiples of 32 but not of 1024: re-anchor on the absolute index.
-        float l1k = gridLines((g + vec2(vOriginFace.xy & 1023)) / 1024.0, 1.8);
-        col = mix(col, vec3(0.015, 0.015, 0.02), l1 * 0.85);
-        col = mix(col, vec3(0.95, 0.55, 0.15), l32 * 0.75);
-        col = mix(col, vec3(0.20, 0.75, 1.00), l1k * 0.75);
+        // Contrasting line: light on dark ground (grass), dark on bright (sand, snow).
+        float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
+        vec3 ink = lum < 0.25 ? vec3(0.9) : vec3(0.02);
+        col = mix(col, ink, gridLines(g, vec2(length(gx), length(gy)), 1.3) * 0.55);
+        if (pc.params.z > 1.5) {
+            vec2 g32 = g / 32.0, g1k = (g + vec2(vOriginFace.xy & 1023)) / 1024.0;
+            col = mix(col, vec3(0.95, 0.55, 0.15), gridLines(g32, fwidth(g32), 1.6) * 0.75);
+            col = mix(col, vec3(0.20, 0.75, 1.00), gridLines(g1k, fwidth(g1k), 1.8) * 0.75);
+        }
     }
 
-    // Picked corner highlight.
+    // --- picked corner highlight.
     if (pc.target.w > 0.0) {
         float dt = length(vRel - pc.target.xyz);
-        col = mix(col, vec3(1.0, 0.12, 0.08), 1.0 - smoothstep(pc.target.w * 0.85, pc.target.w, dt));
+        col = mix(col, vec3(4.0, 0.4, 0.3), 1.0 - smoothstep(pc.target.w * 0.85, pc.target.w, dt));
     }
 
-    // Crosshair.
+    col = aces(col);
+
+    // --- crosshair.
     vec2 c = abs(gl_FragCoord.xy - pc.params.xy * 0.5);
     if ((c.x < 1.0 && c.y < 9.0) || (c.y < 1.0 && c.x < 9.0)) col = vec3(1.0) - col;
-
     outColor = vec4(col, 1.0);
 }

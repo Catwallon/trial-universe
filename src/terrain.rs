@@ -318,4 +318,26 @@ mod tests {
             println!("p{p}: {:.0} m", h[(p * (h.len() - 1)) / 100]);
         }
     }
+
+    #[test]
+    #[ignore]
+    fn print_slope_percentiles() {
+        let t = terrain();
+        for base in [0.05f64, 1.0, 30.0, 300.0] {
+            let mut sl: Vec<f64> = (0..4000)
+                .map(|i| {
+                    let d = fib(i, 4000);
+                    let e = d.cross(DVec3::Y).normalize() * (base / RADIUS);
+                    let f = d.cross(e).normalize() * (base / RADIUS);
+                    let h = t.height(d, 0.005);
+                    let gx = (t.height((d + e).normalize(), 0.005) - h) / base;
+                    let gy = (t.height((d + f).normalize(), 0.005) - h) / base;
+                    (gx * gx + gy * gy).sqrt().atan().to_degrees()
+                })
+                .collect();
+            sl.sort_by(f64::total_cmp);
+            let p = |q: usize| sl[q * (sl.len() - 1) / 100];
+            println!("base {base:>6} m: p50 {:.1}°  p80 {:.1}°  p90 {:.1}°  p95 {:.1}°  p99 {:.1}°", p(50), p(80), p(90), p(95), p(99));
+        }
+    }
 }

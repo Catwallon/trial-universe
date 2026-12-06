@@ -1,0 +1,80 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Tessellation evaluation: displace each micro-vertex along the surface normal by the
+// height map of the materials there. Materials are blended continuously here (not
+// per voxel) so two voxels of different materials share their border exactly.
+
+layout(triangles, equal_spacing, ccw) in;
+
+layout(push_constant) uniform PC {
+    mat4 viewProj;
+    vec4 sunDir;
+    vec4 target;
+    vec4 params; // w: sea level
+    vec4 camPos;
+} pc;
+
+layout(set = 0, binding = 3) uniform sampler2DArray texOrh; // AO, roughness, height
+
+layout(location = 0) in vec3 tRel[];
+layout(location = 1) in vec3 tNormal[];
+layout(location = 2) in vec2 tGrid[];
+layout(location = 3) in ivec3 tOriginFace[];
+layout(location = 4) in float tAlt[];
+layout(location = 5) in vec3 tUp[];
+layout(location = 6) in float tSlope[];
+layout(location = 7) in float tSkirt[];
+layout(location = 8) in float tArid[];
+
+layout(location = 0) out vec3 vRel;
+layout(location = 1) out vec3 vNormal;
+layout(location = 2) out vec2 vGrid;
+layout(location = 3) flat out ivec3 vOriginFace;
+layout(location = 4) out float vAlt;
+layout(location = 5) out vec3 vUp;
+layout(location = 6) out float vSlope;
+layout(location = 8) out float vArid;
+
+#include "common.glsl"
+
+void main() {
+    vec3 b = gl_TessCoord;
+    vec3 rel = tRel[0] * b.x + tRel[1] * b.y + tRel[2] * b.z;
+    vec3 n = normalize(tNormal[0] * b.x + tNormal[1] * b.y + tNormal[2] * b.z);
+    vec2 g = tGrid[0] * b.x + tGrid[1] * b.y + tGrid[2] * b.z;
+    float alt = tAlt[0] * b.x + tAlt[1] * b.y + tAlt[2] * b.z;
+    vec3 up = normalize(tUp[0] * b.x + tUp[1] * b.y + tUp[2] * b.z);
+    float slope = tSlope[0] * b.x + tSlope[1] * b.y + tSlope[2] * b.z;
+    ivec3 of = tOriginFace[0];
+    float arid = tArid[0] * b.x + tArid[1] * b.y + tArid[2] * b.z;
+
+    float dist = length(rel);
+    // Skirt bottoms stay put (their top edge follows the displaced surface).
+    float skirt = tSkirt[0] * b.x + tSkirt[1] * b.y + tSkirt[2] * b.z;
+    float fade = (1.0 - smoothstep(6.0, 12.0, dist)) * (1.0 - skirt);
+    if (fade > 0.0) {
+        vec4 t = vec4(alt - pc.params.w, slope, abs(dot(up, POLE)), arid);
+        vec4 w = smoothWeights(t, 1.0 - clamp(dot(n, up), 0.0, 1.0));
+        // Mip level matched to the micro-triangle size (~8 px).
+        float micro = dist * 8.0 / (pc.params.y * 0.78);
+        float h = 0.0;
+        for (int m = 0; m < 4; m++) {
+            if (w[m] < 0.002) continue;
+            float texel = float(PERIOD[m]) * VOXEL_M / 2048.0;
+            float lod = max(log2(micro / texel), 0.0);
+            h += w[m] * (textureLod(texOrh, vec3(matUV(m, of.xy, g), m), lod).b - 0.5) * DISP[m];
+        }
+        rel += n * h * fade;
+        alt += h * fade;
+    }
+
+    vRel = rel;
+    vNormal = n;
+    vGrid = g;
+    vOriginFace = of;
+    vAlt = alt;
+    vUp = up;
+    vSlope = slope;
+    vArid = arid;
+    gl_Position = pc.viewProj * vec4(rel, 1.0);
+}
