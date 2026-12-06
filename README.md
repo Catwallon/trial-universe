@@ -2,8 +2,8 @@
 
 Rust + Vulkan 1.3 (ash, winit). Planète de rayon 63,71 km (Terre / 100) en voxels de 25 cm,
 coins déformables (étirement max ×1,5), bordures de voxels affichées, relief procédural à
-l'échelle **réelle** de la Terre (1:1), eau, matériaux PBR photoréalistes (un voxel = un
-matériau).
+l'échelle **réelle** de la Terre (1:1), eau, matériaux PBR photoréalistes avec transitions
+naturelles.
 
 ```bash
 ./tools/fetch_materials.sh          # une fois : télécharge les matériaux (~106 Mo, CC0)
@@ -73,9 +73,9 @@ rugosité, occlusion ambiante et hauteur : **Grass004** (herbe), **Ground080** (
 **Rock058** (roche), **Snow010A** (neige / glace des pôles). `tools/fetch_materials.sh` les
 télécharge dans `assets/` (hors git).
 
-**Un voxel = un matériau.** Règles, par ordre de priorité :
-1. **Roche** sur les pentes raides : pente du relief > 14° mesurée à l'échelle du paysage (32 m),
-   ou falaise locale > 38°.
+**Matériaux décidés à l'échelle du paysage, avec transitions.** Règles, par ordre de priorité :
+1. **Roche** sur les pentes raides : pente du relief > 14° mesurée à l'échelle du paysage (32 m).
+   La pente locale d'un voxel n'entre pas en compte : pas de points de roche isolés.
 2. **Neige / glace** aux pôles (latitude > ~56°, plus bas en altitude).
 3. **Sable** au bord de l'eau (moins de 4 m au-dessus de la mer, et le fond marin) et dans les
    zones désertiques (bruit basse fréquence, régions d'environ 20 km).
@@ -85,10 +85,11 @@ télécharge dans `assets/` (hors git).
   avec le LOD : sinon la roche apparaîtrait et disparaîtrait en s'approchant. Le relief filtré à
   64 m est échantillonné sur une grille globale de 32 m, identique pour toutes les tuiles, et la
   pente est stockée dans chaque sommet.
-- Le matériau est décidé avec les valeurs au **centre du voxel**, extrapolées exactement depuis
-  les dérivées écran, donc tout le voxel a le même matériau ; un léger tirage par voxel rend les
-  frontières naturelles. Quand un voxel devient plus petit qu'un pixel, les matériaux se fondent
-  en douceur (sinon ça scintille).
+- Pas de matériau par voxel : les poids des matériaux varient continûment. Les frontières sont
+  déformées par un bruit (motifs de ~1,5 m et ~6 m) pour ne pas suivre des courbes de niveau, puis
+  mélangées **selon les cartes de hauteur** : dans une transition, le matériau le plus haut à cet
+  endroit l'emporte (le sable remplit les creux entre les pierres, l'herbe perce le sable) au lieu
+  d'un simple fondu. Le displacement de la tessellation utilise exactement le même mélange.
 - **Relief réel (tessellation + displacement)** : à moins de 12 m, chaque triangle des tuiles
   voxel est subdivisé sur le GPU (une micro-arête ≈ 10 px, 24 subdivisions max) et soulevé par la
   carte de hauteur des matériaux : roche 25 cm, sable et neige 6 cm, herbe 4 cm. Vraie

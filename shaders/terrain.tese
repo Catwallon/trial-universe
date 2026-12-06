@@ -1,8 +1,8 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 // Tessellation evaluation: displace each micro-vertex along the surface normal by the
-// height map of the materials there. Materials are blended continuously here (not
-// per voxel) so two voxels of different materials share their border exactly.
+// height map of the materials there, blended exactly like the fragment shader does
+// (same weights, same height-based blend), so the relief matches the shading.
 
 layout(triangles, equal_spacing, ccw) in;
 
@@ -54,16 +54,18 @@ void main() {
     float fade = (1.0 - smoothstep(6.0, 12.0, dist)) * (1.0 - skirt);
     if (fade > 0.0) {
         vec4 t = vec4(alt - pc.params.w, slope, abs(dot(up, POLE)), arid);
-        vec4 w = smoothWeights(t, 1.0 - clamp(dot(n, up), 0.0, 1.0));
+        vec4 w = materialWeights(t, boundaryNoise(pc.camPos.xyz + rel));
         // Mip level matched to the micro-triangle size (~8 px).
         float micro = dist * 8.0 / (pc.params.y * 0.78);
-        float h = 0.0;
+        vec4 hm = vec4(0.5);
         for (int m = 0; m < 4; m++) {
-            if (w[m] < 0.002) continue;
+            if (w[m] <= 0.0) continue;
             float texel = float(PERIOD[m]) * VOXEL_M / 2048.0;
             float lod = max(log2(micro / texel), 0.0);
-            h += w[m] * (textureLod(texOrh, vec3(matUV(m, of.xy, g), m), lod).b - 0.5) * DISP[m];
+            hm[m] = textureLod(texOrh, vec3(matUV(m, of.xy, g), m), lod).b;
         }
+        w = heightBlend(w, hm);
+        float h = dot(w, (hm - 0.5) * vec4(DISP[0], DISP[1], DISP[2], DISP[3]));
         rel += n * h * fade;
         alt += h * fade;
     }

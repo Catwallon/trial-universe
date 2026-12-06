@@ -4,7 +4,7 @@
 //! - albedo  RGBA8 sRGB  (colour)
 //! - normal  RGBA8 UNORM (OpenGL-convention tangent-space normal)
 //! - orh     RGBA8 UNORM (R = ambient occlusion, G = roughness, B = height)
-//! Layer index = material id, as used by the fragment shader (one voxel = one material).
+//! Layer index = material id, as used by the fragment shader (blended per pixel).
 
 use std::path::{Path, PathBuf};
 

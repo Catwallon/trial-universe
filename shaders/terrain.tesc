@@ -79,11 +79,11 @@ void main() {
         // materials at the patch centre (grass: 4 cm, rock: 25 cm).
         vec3 c = (vRel[0] + vRel[1] + vRel[2]) / 3.0;
         vec3 up = normalize(vUp[0] + vUp[1] + vUp[2]);
-        vec3 nn = normalize(vNormal[0] + vNormal[1] + vNormal[2]);
         vec4 t = vec4((vAlt[0] + vAlt[1] + vAlt[2]) / 3.0 - pc.params.w, (vSlope[0] + vSlope[1] + vSlope[2]) / 3.0,
                       abs(dot(up, POLE)), (vArid[0] + vArid[1] + vArid[2]) / 3.0);
-        vec4 w = smoothWeights(t, 1.0 - clamp(dot(nn, up), 0.0, 1.0));
-        float disp = dot(w, vec4(DISP[0], DISP[1], DISP[2], DISP[3]));
+        // Both noise extremes: the boundary wobble can bring rock up to here.
+        vec4 dispM = vec4(DISP[0], DISP[1], DISP[2], DISP[3]);
+        float disp = max(dot(materialWeights(t, -1.0), dispM), dot(materialWeights(t, 1.0), dispM));
         float reliefPx = disp / max(length(c), 0.01) * pc.params.y * 0.78;
         // Skirts (vertical crack fillers below tile borders) are not tessellated.
         if (vSkirt[0] + vSkirt[1] + vSkirt[2] > 0.0 || reliefPx < 2.0) {

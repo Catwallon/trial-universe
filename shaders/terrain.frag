@@ -1,6 +1,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
-// Terrain shading: one PBR material per voxel (grass, sand, rock, snow), real-scale
+// Terrain shading: PBR materials (grass, sand, rock, snow) with natural, height-blended
+// transitions decided at landscape scale (never per voxel), real-scale
 // CC0 textures (ambientCG), height-map self-shadowing up close (the relief itself is
 // real geometry, displaced by the tessellation stage), GGX lighting, ACES tone mapping.
 
@@ -76,27 +77,11 @@ void main() {
 
     vec2 g = vGrid;
     vec2 gx = dFdxFine(g), gy = dFdyFine(g);
-    float vpp = max(length(gx), length(gy)); // voxels per pixel
 
-    // --- material: one per voxel. Classification inputs are taken at the voxel
-    // centre, extrapolated from screen-space derivatives (exact within a triangle),
-    // so every fragment of a voxel agrees.
+    // --- material weights: continuous, from landscape-scale inputs only, boundaries
+    // broken up by noise; height-blended below once the two candidates are sampled.
     vec4 t = vec4(vAlt - sea, vSlope, abs(dot(up, POLE)), vArid);
-    float cliff = 1.0 - clamp(dot(N, up), 0.0, 1.0);
-    float det = gx.x * gy.y - gx.y * gy.x;
-    vec2 dc = floor(g) + 0.5 - g;
-    vec2 s = abs(det) > 1e-12 ? vec2(dc.x * gy.y - dc.y * gy.x, gx.x * dc.y - gx.y * dc.x) / det : vec2(0.0);
-    if (dot(s, s) > 1e5) s = vec2(0.0);
-    vec4 tc = t + dFdxFine(t) * s.x + dFdyFine(t) * s.y;
-    float cliffc = cliff + dFdxFine(cliff) * s.x + dFdyFine(cliff) * s.y;
-    ivec2 cell = ivec2(floor(g)) + vOriginFace.xy;
-    uvec3 h = pcg3d(uvec3(uvec2(cell), uint(vOriginFace.z)));
-    float jitter = float(h.x & 0xffffu) / 32767.5 - 1.0;
-    int m0 = classify(tc, cliffc, jitter);
-    // Hard per-voxel choice while voxels are visible, smooth blend once sub-pixel.
-    float hard = 1.0 - smoothstep(0.6, 1.5, vpp);
-    vec4 onehot = vec4(m0 == GRASS, m0 == SAND, m0 == ROCK, m0 == SNOW);
-    vec4 w = mix(smoothWeights(t, cliff), onehot, hard);
+    vec4 w = materialWeights(t, boundaryNoise(pc.camPos.xyz + vRel));
 
     // --- tangent frame from the lattice coordinates (no stored tangents).
     vec3 dp1 = dFdx(vRel), dp2 = dFdy(vRel);
@@ -121,25 +106,35 @@ void main() {
         if (m != dom && m != second) w[m] = 0.0;
     }
     w /= max(w[dom] + w[second], 1e-4);
+    vec2 uvs[4];
+    vec4 orh[4];
+    vec4 hm = vec4(0.5);
+    for (int m = 0; m < 4; m++) {
+        if (w[m] <= 0.0) continue; // heightBlend never revives a zero weight
+        float P = float(PERIOD[m]);
+        uvs[m] = matUV(m, vOriginFace.xy, g);
+        orh[m] = textureGrad(texOrh, vec3(uvs[m], m), gx / P, gy / P);
+        hm[m] = orh[m].b;
+    }
+    w = heightBlend(w, hm);
+    dom = w[second] > w[dom] ? second : dom;
     float shadowW = 1.0 - smoothstep(6.0, 15.0, dist);
     vec3 albedo = vec3(0.0), nts = vec3(0.0);
     float ao = 0.0, rough = 0.0, shadow = 1.0;
     for (int m = 0; m < 4; m++) {
         if (w[m] < 0.002) continue;
         float P = float(PERIOD[m]);
-        vec2 uv = matUV(m, vOriginFace.xy, g), dx = gx / P, dy = gy / P;
+        vec2 uv = uvs[m], dx = gx / P, dy = gy / P;
         if (m == dom && shadowW > 0.0) {
-            float depth = 1.0 - heightAt(m, uv, dx, dy);
-            shadow = mix(1.0, selfShadow(m, uv, depth, lts, dx, dy), shadowW);
+            shadow = mix(1.0, selfShadow(m, uv, 1.0 - hm[m], lts, dx, dy), shadowW);
         }
         vec3 a = textureGrad(texAlbedo, vec3(uv, m), dx, dy).rgb;
         vec3 n = textureGrad(texNormal, vec3(uv, m), dx, dy).xyz * 2.0 - 1.0;
         n.y = -n.y; // OpenGL-convention normal map, Vulkan (top-left) texture origin
-        vec4 o = textureGrad(texOrh, vec3(uv, m), dx, dy);
         albedo += a * w[m];
         nts += n * w[m];
-        ao += o.r * w[m];
-        rough += max(o.g, ROUGH_MIN[m]) * w[m];
+        ao += orh[m].r * w[m];
+        rough += max(orh[m].g, ROUGH_MIN[m]) * w[m];
     }
     vec3 Nw = normalize(TBN * normalize(nts));
 
