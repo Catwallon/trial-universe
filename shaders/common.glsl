@@ -65,3 +65,7 @@ vec4 heightBlend(vec4 w, vec4 h) {
 vec2 matUV(int m, ivec2 origin, vec2 g) {
     return (vec2(origin % PERIOD[m]) + g) / float(PERIOD[m]);
 }
+
+vec3 aces(vec3 x) {
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}

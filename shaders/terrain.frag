@@ -29,11 +29,12 @@ layout(set = 0, binding = 3) uniform sampler2DArray texOrh; // AO, roughness, he
 
 layout(location = 0) out vec4 outColor;
 
+#define ATM_R pc.camPos.w
 #include "common.glsl"
+#include "atmosphere.glsl"
 
 // Roughness floor: vegetation and sand are never glossy, wet-looking rock is.
 const float ROUGH_MIN[4] = float[](0.75, 0.6, 0.35, 0.3);
-const vec3 SUN = vec3(1.0, 0.96, 0.90) * 2.0;
 const vec3 SKY = vec3(0.32, 0.45, 0.68) * 0.7;
 const vec3 BOUNCE = vec3(0.16, 0.13, 0.10) * 0.6;
 
@@ -58,9 +59,6 @@ float selfShadow(int m, vec2 uv, float depth, vec3 l, vec2 dx, vec2 dy) {
 }
 
 // ---------------------------------------------------------------- lighting
-vec3 aces(vec3 x) {
-    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
-}
 float gridLines(vec2 g, vec2 fw, float widthPx) {
     fw = max(fw, vec2(1e-7));
     vec2 d = abs(fract(g + 0.5) - 0.5) / fw;
@@ -157,11 +155,24 @@ void main() {
     float G = ndv / (ndv * (1.0 - k) + k) * ndl / (ndl * (1.0 - k) + k);
     float F = 0.04 + 0.96 * pow(1.0 - max(dot(H, V), 0.0), 5.0);
     float spec = D * G * F / max(4.0 * ndv * ndl, 1e-4);
+    // Sunlight filtered by the air above this point (warmer and dimmer low on the
+    // horizon, gone in the planet's shadow); skylight fades through twilight.
+    vec3 world = pc.camPos.xyz + vRel;
+    vec3 sun = SUN_SPACE * sunTransmittance(world, L);
+    float daylight = smoothstep(-0.12, 0.25, dot(up, L));
     // Canopy: under forests (they grow on grass) the trees above shade the ground.
     float under = vForest * w[GRASS] * (1.0 - smoothstep(900.0, 1500.0, dist));
-    vec3 direct = (albedo * (1.0 - F) + spec) * SUN * ndl * shadow * (1.0 - 0.75 * under);
-    vec3 ambient = albedo * mix(BOUNCE, SKY, dot(Nw, up) * 0.5 + 0.5) * ao * (1.0 - 0.45 * under);
+    vec3 direct = (albedo * (1.0 - F) + spec) * sun * ndl * shadow * (1.0 - 0.75 * under);
+    vec3 ambient = albedo * mix(BOUNCE, SKY, dot(Nw, up) * 0.5 + 0.5) * ao * daylight * (1.0 - 0.45 * under);
     vec3 col = direct + ambient;
+
+    // --- aerial perspective: air between the camera and this point.
+    if (dist > 30.0) {
+        vec3 ins, tr;
+        int n = int(clamp(dist / 2000.0, 4.0, 12.0));
+        atmosphere(pc.camPos.xyz, vRel / dist, dist, L, n, ign(gl_FragCoord.xy), ins, tr);
+        col = col * tr + ins;
+    }
 
     // --- voxel borders (G cycles: off / voxels / voxels + 32 & 1024 blocks).
     if (pc.params.z > 0.5) {

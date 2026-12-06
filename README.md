@@ -141,7 +141,23 @@ surface est sous l'eau (fonds jusqu'à ~−630 m) ; `[` et `]` déplacent le niv
 - L'altitude de chaque sommet est calculée au second ordre depuis l'origine de la tuile
   (précise au millimètre sans coordonnées f32 à l'échelle de la planète).
 - Couleur selon la profondeur d'eau (turquoise transparent au bord, bleu sombre au large),
-  reflet du ciel (Fresnel de Schlick) et reflet du soleil.
+  reflet du vrai ciel de l'atmosphère (Fresnel de Schlick) et reflet du soleil.
+
+## Atmosphère (`shaders/atmosphere.glsl`, `shaders/sky.frag`)
+
+Diffusion physique Rayleigh + Mie et absorption par l'ozone, avec les valeurs **réelles** de
+la Terre (hauteurs d'échelle 8 km / 1,2 km, sommet à 80 km), cohérentes avec le relief 1:1 :
+ciel bleu au sol, horizon plus clair, le ciel s'assombrit en montant et devient noir étoilé
+vers 30–50 km ; depuis l'orbite, limbe lumineux et ombre de la planète dans l'air.
+
+- Sans tables précalculées : l'épaisseur optique le long d'un rayon vient d'une
+  approximation analytique de la fonction de Chapman ; l'intégrale de diffusion est
+  échantillonnée (resserrée vers le point le plus bas du rayon, décalage par pixel).
+- Diffusion simple + terme approché de diffusion multiple (qui adoucit l'ombre de la planète).
+- Passe ciel : triangle plein écran dessiné en premier (sans profondeur), disque solaire,
+  étoiles procédurales visibles seulement quand le ciel devant elles est sombre.
+- Terrain et eau : perspective aérienne (voile bleuté au loin), lumière du soleil filtrée
+  par l'air au-dessus du point, lumière du ciel qui s'éteint au crépuscule.
 
 ## Architecture
 

@@ -1,4 +1,5 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
 // Pine bark / needles / billboards: alpha-tested PBR with needle translucency.
 
 layout(location = 0) in vec3 vRel;
@@ -27,13 +28,12 @@ layout(set = 0, binding = 9) uniform sampler2DArray bbOrs;
 
 layout(location = 0) out vec4 outColor;
 
-const vec3 SUN = vec3(1.0, 0.96, 0.90) * 2.0;
+#define ATM_R pc.camPos.w
+#include "common.glsl"
+#include "atmosphere.glsl"
+
 const vec3 SKY = vec3(0.32, 0.45, 0.68) * 0.7;
 const vec3 BOUNCE = vec3(0.16, 0.13, 0.10) * 0.6;
-
-vec3 aces(vec3 x) {
-    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
-}
 
 void main() {
     bool bb = vMat >= 2;
@@ -76,7 +76,16 @@ void main() {
     vec3 trans = a.rgb * ors.b * (0.2 * back + 0.5 * forwardScatter) * vec3(0.85, 1.0, 0.7);
 
     float ao = ors.r * mix(0.35, 1.0, vAO);
-    vec3 ambient = a.rgb * mix(BOUNCE, SKY, dot(Nw, up) * 0.5 + 0.5) * ao;
-    vec3 col = (a.rgb * ndl + spec + trans) * SUN * mix(0.6, 1.0, ao) + ambient;
+    // Sunlight filtered by the air, skylight fading at twilight, aerial perspective.
+    vec3 sun = SUN_SPACE * sunTransmittance(pc.camPos.xyz + vRel, L);
+    float daylight = smoothstep(-0.12, 0.25, dot(up, L));
+    vec3 ambient = a.rgb * mix(BOUNCE, SKY, dot(Nw, up) * 0.5 + 0.5) * ao * daylight;
+    vec3 col = (a.rgb * ndl + spec + trans) * sun * mix(0.6, 1.0, ao) + ambient;
+    float dist = length(vRel);
+    if (dist > 30.0) {
+        vec3 ins, tr;
+        atmosphere(pc.camPos.xyz, vRel / dist, dist, L, int(clamp(dist / 2000.0, 4.0, 12.0)), ign(gl_FragCoord.xy), ins, tr);
+        col = col * tr + ins;
+    }
     outColor = vec4(aces(col), 1.0);
 }

@@ -26,6 +26,13 @@ pub struct Push {
     pub cam_pos: [f32; 4], // xyz camera (planet frame, f32 is enough for colouring), w radius
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Terrain,
+    Water,
+    Sky,
+}
+
 /// Draw counts per pipeline for one frame.
 #[derive(Clone, Copy)]
 pub struct Draws {
@@ -80,6 +87,7 @@ pub struct Gpu {
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     pipeline_water: vk::Pipeline,
+    pipeline_sky: vk::Pipeline,
     /// Voxel tiles near the camera: tessellated + displaced (None without the feature).
     pipeline_tess: Option<vk::Pipeline>,
     pipeline_tree: vk::Pipeline,
@@ -250,6 +258,7 @@ impl Gpu {
                 layout,
                 pipeline: vk::Pipeline::null(),
                 pipeline_water: vk::Pipeline::null(),
+                pipeline_sky: vk::Pipeline::null(),
                 pipeline_tess: None,
                 pipeline_tree: vk::Pipeline::null(),
                 tree_vb: Buffer { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut() },
@@ -288,7 +297,7 @@ impl Gpu {
                 None,
                 &stride,
                 &coarse_attrs,
-                false,
+                Kind::Terrain,
                 false,
             );
             // Real displacement on voxel tiles: tessellation control + evaluation stages.
@@ -302,7 +311,7 @@ impl Gpu {
                     )),
                     &stride,
                     &coarse_attrs,
-                    false,
+                    Kind::Terrain,
                     wire,
                 ));
             }
@@ -313,7 +322,17 @@ impl Gpu {
                 None,
                 &stride,
                 &coarse_attrs,
-                true,
+                Kind::Water,
+                false,
+            );
+            // Sky: full-screen triangle under everything (atmosphere, sun, stars).
+            gpu.pipeline_sky = gpu.build_pipeline(
+                include_bytes!(concat!(env!("OUT_DIR"), "/sky.vert.spv")),
+                include_bytes!(concat!(env!("OUT_DIR"), "/sky.frag.spv")),
+                None,
+                &[],
+                &[],
+                Kind::Sky,
                 false,
             );
             // Geometry: shared index buffer + vertex slot arena. Host-visible so mesher
@@ -353,7 +372,7 @@ impl Gpu {
                 None,
                 &tree_bindings,
                 &tree_attrs,
-                false,
+                Kind::Terrain,
                 false,
             );
 
@@ -833,9 +852,11 @@ impl Gpu {
         tess: Option<(&[u8], &[u8])>,
         bindings: &[vk::VertexInputBindingDescription],
         attrs: &[vk::VertexInputAttributeDescription],
-        water: bool,
+        kind: Kind,
         wire: bool,
     ) -> vk::Pipeline {
+        let water = kind == Kind::Water;
+        let sky = kind == Kind::Sky;
         unsafe {
             let load = |bytes: &[u8]| {
                 let code = ash::util::read_spv(&mut std::io::Cursor::new(bytes)).unwrap();
@@ -885,13 +906,13 @@ impl Gpu {
             let rs = vk::PipelineRasterizationStateCreateInfo::default()
                 .polygon_mode(if wire { vk::PolygonMode::LINE } else { vk::PolygonMode::FILL })
                 // Water is seen from below too; displaced micro-triangles can face away.
-                .cull_mode(if water || tess.is_some() || bindings.len() > 1 { vk::CullModeFlags::NONE } else { vk::CullModeFlags::BACK })
+                .cull_mode(if water || sky || tess.is_some() || bindings.len() > 1 { vk::CullModeFlags::NONE } else { vk::CullModeFlags::BACK })
                 .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
                 .line_width(1.0);
             let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
             let ds = vk::PipelineDepthStencilStateCreateInfo::default()
-                .depth_test_enable(true)
-                .depth_write_enable(!water)
+                .depth_test_enable(!sky)
+                .depth_write_enable(!water && !sky)
                 .depth_compare_op(vk::CompareOp::GREATER); // reversed Z
             let cba = [vk::PipelineColorBlendAttachmentState::default()
                 .color_write_mask(vk::ColorComponentFlags::RGBA)
@@ -1057,10 +1078,14 @@ impl Gpu {
                 }],
             );
             d.cmd_set_scissor(cmd, 0, &[area]);
-            // Terrain (plain + tessellated) in two indirect draws, trees (one instanced
-            // draw per species × LOD), then the water, blended last.
             let stride = std::mem::size_of::<vk::DrawIndexedIndirectCommand>() as u32;
             let bytes = std::slice::from_raw_parts(push as *const Push as *const u8, std::mem::size_of::<Push>());
+            // Sky first (covers the whole screen, no depth), then the terrain (plain +
+            // tessellated) in two indirect draws, trees (one instanced draw per species ×
+            // LOD), then the water, blended last.
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline_sky);
+            d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::ALL_GRAPHICS, 0, bytes);
+            d.cmd_draw(cmd, 3, 1, 0, 0);
             let n = draws.coarse + draws.voxel;
             for (pass, (pipe, first, count)) in [
                 (self.pipeline, 0, draws.coarse),
@@ -1258,6 +1283,7 @@ impl Drop for Gpu {
             self.device.destroy_pipeline(self.pipeline_tree, None);
             self.device.destroy_pipeline(self.pipeline, None);
             self.device.destroy_pipeline(self.pipeline_water, None);
+            self.device.destroy_pipeline(self.pipeline_sky, None);
             if let Some(p) = self.pipeline_tess {
                 self.device.destroy_pipeline(p, None);
             }
