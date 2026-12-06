@@ -146,12 +146,16 @@ rugosité), sans LOD.
   en amas (champ de bruit à ~100 m).
 - **LOD et distance d'affichage selon la taille à l'écran** : un bloc de 6 m reste visible de
   loin, un galet disparaît vite.
-- Éclairés comme le reste (ombres reçues, soleil filtré par l'air, perspective aérienne). Ils
-  ne projettent pas encore d'ombre : ils ne sont pas dessinés dans les cartes d'ombre.
+- Éclairés comme le reste (ombres reçues, soleil filtré par l'air, perspective aérienne) et
+  **projettent leur ombre** : les rochers de 40 cm et plus sont dessinés dans les cascades
+  (pipeline profondeur seule), y compris ceux hors écran dont l'ombre (jusqu'à 40 m) entre
+  dans l'image ; comme pour les arbres, chaque groupe d'instances est trié par première
+  cascade atteinte et chaque cascade en dessine un préfixe. Les galets n'en projettent pas
+  (invisible face au coût).
 
 ## Ombres (`shadow.rs`, `shaders/shadow.glsl`)
 
-Ombres portées du soleil par le relief et les arbres, sur le sol, les arbres (y compris leurs
+Ombres portées du soleil par le relief, les arbres et les rochers, sur le sol, les arbres (y compris leurs
 propres branches) et l'eau : 4 cascades de cartes d'ombre 2048², profondeur D32.
 
 - **Cascades** : découpe géométrique entre le sol le plus proche et la portée des ombres (4 km au

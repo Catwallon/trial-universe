@@ -293,7 +293,8 @@ impl App {
             gpu.upload_tree_instances(&self.tree_inst, &self.tree_buckets);
         }
         if let Some(r) = &mut self.rocks {
-            r.update(&view, &lod.drawn, lod.sea_level, &mut self.rock_inst, &mut self.rock_buckets);
+            let reach = if self.shadows { cascades.reach } else { [-1.0; shadow::CASCADES] };
+            r.update(&view, &lod.drawn, lod.sea_level, &reach, &mut self.rock_inst, &mut self.rock_buckets);
             gpu.upload_rock_instances(&self.rock_inst, &self.rock_buckets);
         }
 

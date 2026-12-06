@@ -80,6 +80,7 @@ struct ShadowMap {
     raw_sampler: vk::Sampler,
     terrain: vk::Pipeline,
     tree: vk::Pipeline,
+    rock: vk::Pipeline,
 }
 
 struct Swapchain {
@@ -320,6 +321,7 @@ impl Gpu {
                     raw_sampler: vk::Sampler::null(),
                     terrain: vk::Pipeline::null(),
                     tree: vk::Pipeline::null(),
+                    rock: vk::Pipeline::null(),
                 },
                 shadow_vp: None,
                 tree_vb: Buffer { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut() },
@@ -473,6 +475,9 @@ impl Gpu {
             );
             // Shadow casters: same vertex shaders, depth only (alpha-tested needles).
             gpu.create_shadow_map();
+            // Rocks are opaque: depth only, no fragment shader.
+            gpu.shadow.rock =
+                gpu.build_shadow_pipeline(include_bytes!(concat!(env!("OUT_DIR"), "/rock.vert.spv")), None, &rock_bindings, &rock_attrs);
             gpu.shadow.terrain = gpu.build_shadow_pipeline(vs, None, &stride, &coarse_attrs);
             gpu.shadow.tree = gpu.build_shadow_pipeline(
                 include_bytes!(concat!(env!("OUT_DIR"), "/tree.vert.spv")),
@@ -1357,7 +1362,7 @@ impl Gpu {
             d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
                 .unwrap();
 
-            self.record_shadows(cmd, desc, indirect, tree_inst, push, &draws);
+            self.record_shadows(cmd, desc, indirect, tree_inst, rock_inst, push, &draws);
 
             let pre = [
                 vk::ImageMemoryBarrier2::default()
@@ -1447,7 +1452,7 @@ impl Gpu {
                     d.cmd_bind_vertex_buffers(cmd, 0, &[self.rock_vb.buf, rock_inst], &[0, 0]);
                     d.cmd_bind_index_buffer(cmd, self.rock_ib.buf, 0, vk::IndexType::UINT32);
                     d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::ALL_GRAPHICS, 0, bytes);
-                    for b in &self.rock_draws {
+                    for b in self.rock_draws.iter().filter(|b| b.screen) {
                         let (first_index, index_count, vertex_offset) = self.rock_lods[b.lod as usize];
                         d.cmd_draw_indexed(cmd, index_count, b.count, first_index, vertex_offset, b.first);
                     }
@@ -1529,6 +1534,7 @@ impl Gpu {
         desc: vk::DescriptorSet,
         indirect: vk::Buffer,
         tree_inst: vk::Buffer,
+        rock_inst: vk::Buffer,
         push: &Push,
         draws: &Draws,
     ) {
@@ -1594,6 +1600,17 @@ impl Gpu {
                     d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::ALL_GRAPHICS, 0, bytes);
                     for b in self.tree_draws.iter().filter(|b| b.cascade[c] > 0) {
                         let (first_index, index_count, vertex_offset) = self.tree_meshes[b.species as usize][b.lod as usize];
+                        d.cmd_draw_indexed(cmd, index_count, b.cascade[c], first_index, vertex_offset, b.first);
+                    }
+                }
+                if self.rock_draws.iter().any(|b| b.cascade[c] > 0) {
+                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.shadow.rock);
+                    d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[desc], &[]);
+                    d.cmd_bind_vertex_buffers(cmd, 0, &[self.rock_vb.buf, rock_inst], &[0, 0]);
+                    d.cmd_bind_index_buffer(cmd, self.rock_ib.buf, 0, vk::IndexType::UINT32);
+                    d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::ALL_GRAPHICS, 0, bytes);
+                    for b in self.rock_draws.iter().filter(|b| b.cascade[c] > 0) {
+                        let (first_index, index_count, vertex_offset) = self.rock_lods[b.lod as usize];
                         d.cmd_draw_indexed(cmd, index_count, b.cascade[c], first_index, vertex_offset, b.first);
                     }
                 }
@@ -1716,6 +1733,7 @@ impl Drop for Gpu {
             self.device.destroy_sampler(s.raw_sampler, None);
             self.device.destroy_pipeline(s.terrain, None);
             self.device.destroy_pipeline(s.tree, None);
+            self.device.destroy_pipeline(s.rock, None);
             for &(img, mem, view) in &self.textures {
                 self.device.destroy_image_view(view, None);
                 self.device.destroy_image(img, None);

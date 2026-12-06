@@ -7,6 +7,10 @@
 //!   sea. Boulders gather in clusters (fields::rock_clusters).
 //! - LOD and draw distance come from the rock's size on screen, so a 6 m boulder stays
 //!   visible far away while pebbles disappear quickly.
+//! - Shadows like the trees: rocks of 40 cm and more are also drawn into the sun's
+//!   shadow cascades, including off-screen ones whose shadow reaches the view; within a
+//!   bucket, instances are ordered by the first cascade they can reach, so cascade i
+//!   draws a prefix.
 
 use crate::lod::View;
 use crate::mesh::{TileKey, oct_encode};
@@ -14,6 +18,7 @@ use crate::planet::{self, N, RADIUS, VOXEL};
 use crate::terrain::terrain;
 use crate::trees::visible_cells;
 use crate::fields;
+use crate::shadow::CASCADES;
 use crossbeam_channel::{Receiver, Sender};
 use glam::{DQuat, DVec3, Vec3};
 use rustc_hash::FxHashMap;
@@ -25,6 +30,10 @@ pub const MAX_INSTANCES: usize = 1 << 17;
 const MAX_DIST: f64 = 1500.0;
 /// Source rock size (m): sizes below are in these units.
 const BASE: f64 = 0.7;
+/// Longest rock shadow considered (m): a 6.5 m boulder under a low sun.
+const SHADOW_SWEEP: f64 = 40.0;
+/// Smaller rocks cast no shadow (invisible next to the cost).
+const MIN_SHADOW_SIZE: f64 = 0.4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -216,6 +225,10 @@ pub struct Bucket {
     pub lod: u8,
     pub first: u32,
     pub count: u32,
+    /// On screen (else only drawn into the shadow maps).
+    pub screen: bool,
+    /// Number of leading instances drawn into each shadow cascade.
+    pub cascade: [u32; CASCADES],
 }
 
 #[derive(Default, Clone, Copy)]
@@ -232,7 +245,8 @@ pub struct Rocks {
     in_flight: usize,
     sea: f64,
     frame: u64,
-    lists: [Vec<RockInstance>; LODS],
+    /// Per (LOD, shadow only): (first cascade reached, instance).
+    lists: Vec<Vec<(u8, RockInstance)>>,
     pub stats: Stats,
 }
 
@@ -263,16 +277,19 @@ impl Rocks {
             in_flight: 0,
             sea: f64::NAN,
             frame: 0,
-            lists: Default::default(),
+            lists: vec![Vec::new(); LODS * 2],
             stats: Stats::default(),
         }
     }
 
+    /// Fill `out` with this frame's instances grouped in `buckets`. `reach[i]`: rocks
+    /// farther than this from the camera cannot shadow cascade i.
     pub fn update(
         &mut self,
         v: &View,
         tiles: &[(TileKey, (DVec3, f64), bool)],
         sea: f64,
+        reach: &[f64; CASCADES],
         out: &mut Vec<RockInstance>,
         buckets: &mut Vec<Bucket>,
     ) {
@@ -290,8 +307,7 @@ impl Rocks {
                 }
             }
         }
-        // On-screen cells only: rocks are not drawn into the shadow maps.
-        let mut cells: Vec<_> = visible_cells(v, tiles, MAX_DIST, 8.0, 0.0).into_iter().filter(|c| c.2).collect();
+        let mut cells = visible_cells(v, tiles, MAX_DIST, 8.0, SHADOW_SWEEP);
         cells.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
         for l in &mut self.lists {
             l.clear();
@@ -299,7 +315,7 @@ impl Rocks {
         // Size on screen (px) of a 1 m object at 1 m.
         let focal = v.viewport_h * 0.5 / v.tan_half_fov_y;
         let (frame, mut count, mut missing) = (self.frame, 0, 0);
-        for &(key, _, _) in &cells {
+        for &(key, _, screen) in &cells {
             let c = self.cells.entry(key).or_insert(Cell { rocks: None, pending: false, last_used: 0 });
             c.last_used = frame;
             let Some(rocks) = &c.rocks else {
@@ -313,7 +329,9 @@ impl Rocks {
             };
             for r in rocks.iter() {
                 let rel = r.pos - v.pos;
-                let px = r.scale as f64 * BASE * focal / rel.length().max(0.01);
+                let d = rel.length();
+                let size = r.scale as f64 * BASE;
+                let px = size * focal / d.max(0.01);
                 let lod = match px {
                     x if x > 900.0 => 0,
                     x if x > 160.0 => 1,
@@ -321,22 +339,37 @@ impl Rocks {
                     x if x > 3.0 => 3,
                     _ => continue,
                 };
-                count += 1;
-                self.lists[lod].push(RockInstance {
+                let ring = if size >= MIN_SHADOW_SIZE {
+                    reach.iter().position(|&r| d <= r).unwrap_or(CASCADES) as u8
+                } else {
+                    CASCADES as u8
+                };
+                if !screen && ring as usize == CASCADES {
+                    continue;
+                }
+                count += screen as usize;
+                let inst = RockInstance {
                     pos_scale: [rel.x as f32, rel.y as f32, rel.z as f32, r.scale],
                     quat: r.quat,
                     stretch: [r.stretch[0], r.stretch[1], r.stretch[2], 0.0],
-                });
+                };
+                self.lists[lod * 2 + !screen as usize].push((ring, inst));
             }
         }
         out.clear();
         buckets.clear();
-        for (lod, l) in self.lists.iter().enumerate() {
+        for (i, l) in self.lists.iter_mut().enumerate() {
             let n = l.len().min(MAX_INSTANCES - out.len());
-            if n > 0 {
-                buckets.push(Bucket { lod: lod as u8, first: out.len() as u32, count: n as u32 });
-                out.extend_from_slice(&l[..n]);
+            if n == 0 {
+                continue;
             }
+            l.sort_unstable_by_key(|e| e.0);
+            let mut cascade = [0u32; CASCADES];
+            for (c, k) in cascade.iter_mut().enumerate() {
+                *k = l[..n].partition_point(|e| e.0 as usize <= c) as u32;
+            }
+            buckets.push(Bucket { lod: (i / 2) as u8, first: out.len() as u32, count: n as u32, screen: i % 2 == 0, cascade });
+            out.extend(l[..n].iter().map(|e| e.1));
         }
         if frame % 60 == 0 {
             self.cells.retain(|_, c| c.pending || c.last_used + 300 > frame);
