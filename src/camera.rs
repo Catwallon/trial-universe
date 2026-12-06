@@ -1,0 +1,100 @@
+//! Planet-aware free camera in f64. "Up" is always the local vertical: the heading frame
+//! is parallel-transported along the sphere each frame, pitch is kept separately.
+
+use crate::planet::RADIUS;
+use glam::{DMat3, DQuat, DVec3, Mat4, Vec4};
+
+pub struct Camera {
+    pub pos: DVec3,
+    heading: DQuat,
+    pitch: f64,
+    pub fov_y: f64,
+    pub speed_mult: f64,
+}
+
+pub const MIN_ALTITUDE: f64 = 0.004; // 4 mm: still above a fully raised corner
+pub const NEAR: f32 = 0.0005;
+
+impl Camera {
+    pub fn new() -> Self {
+        let mut c = Camera { pos: DVec3::Z * RADIUS * 3.0, heading: DQuat::IDENTITY, pitch: 0.0, fov_y: 65f64.to_radians(), speed_mult: 1.0 };
+        c.preset(1);
+        c
+    }
+
+    pub fn preset(&mut self, n: u32) {
+        let (dir, alt, pitch, yaw) = match n {
+            1 => (DVec3::new(0.35, 0.25, 1.0), RADIUS * 1.6, -89f64, 0.0),
+            2 => (DVec3::new(0.35, 0.25, 1.0), 1.7, -12.0, 0.0),
+            3 => (DVec3::new(0.35, 0.25, 1.0), 0.035, -55.0, 0.0),
+            // Cube corner: three faces meet, shows the lattice seams.
+            _ => (DVec3::ONE, 0.08, -70.0, 0.4),
+        };
+        self.pos = dir.normalize() * (RADIUS + alt);
+        let up = self.pos.normalize();
+        let east = DVec3::Y.cross(up).try_normalize().unwrap_or(DVec3::X);
+        let north = up.cross(east);
+        // Heading frame: X = east, Y = up, -Z = north.
+        self.heading = DQuat::from_mat3(&DMat3::from_cols(east, up, -north)) * DQuat::from_rotation_y(yaw);
+        self.pitch = pitch.to_radians();
+    }
+
+    pub fn altitude(&self) -> f64 {
+        self.pos.length() - RADIUS
+    }
+
+    fn rot(&self) -> DQuat {
+        self.heading * DQuat::from_rotation_x(self.pitch)
+    }
+    pub fn fwd(&self) -> DVec3 {
+        self.rot() * -DVec3::Z
+    }
+    pub fn right(&self) -> DVec3 {
+        self.rot() * DVec3::X
+    }
+    pub fn up(&self) -> DVec3 {
+        self.rot() * DVec3::Y
+    }
+
+    pub fn look(&mut self, dx: f64, dy: f64) {
+        let up = self.pos.normalize();
+        self.heading = (DQuat::from_axis_angle(up, -dx) * self.heading).normalize();
+        self.pitch = (self.pitch - dy).clamp(-1.56, 1.56);
+    }
+
+    /// `m` = (right, up, forward) input in [-1,1].
+    pub fn update(&mut self, m: DVec3, boost: bool, dt: f64) {
+        let speed = self.altitude().max(0.01) * 1.2 * self.speed_mult * if boost { 5.0 } else { 1.0 };
+        let radial = self.pos.normalize();
+        let delta = (self.right() * m.x + radial * m.y + self.fwd() * m.z) * speed * dt;
+        self.pos += delta;
+        let r = self.pos.length();
+        if r < RADIUS + MIN_ALTITUDE {
+            self.pos *= (RADIUS + MIN_ALTITUDE) / r;
+        }
+        // Parallel transport: keep the heading frame's up on the local vertical.
+        let up = self.pos.normalize();
+        let cur = self.heading * DVec3::Y;
+        self.heading = (DQuat::from_rotation_arc(cur, up) * self.heading).normalize();
+    }
+
+    /// Rotation-only view × reversed-Z infinite perspective (Vulkan clip space).
+    /// Translation is applied per tile in f64 on the CPU (camera-relative rendering).
+    pub fn view_proj(&self, aspect: f32) -> Mat4 {
+        let (r, u, f) = (self.right().as_vec3(), self.up().as_vec3(), self.fwd().as_vec3());
+        let view = Mat4::from_cols(
+            Vec4::new(r.x, u.x, -f.x, 0.0),
+            Vec4::new(r.y, u.y, -f.y, 0.0),
+            Vec4::new(r.z, u.z, -f.z, 0.0),
+            Vec4::W,
+        );
+        let t = 1.0 / (self.fov_y as f32 * 0.5).tan();
+        let proj = Mat4::from_cols(
+            Vec4::new(t / aspect, 0.0, 0.0, 0.0),
+            Vec4::new(0.0, -t, 0.0, 0.0),
+            Vec4::new(0.0, 0.0, 0.0, -1.0),
+            Vec4::new(0.0, 0.0, NEAR, 0.0),
+        );
+        proj * view
+    }
+}

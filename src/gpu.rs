@@ -1,0 +1,800 @@
+//! Vulkan 1.3 renderer: dynamic rendering + synchronization2, reversed-Z infinite
+//! depth (D32F), one multi-draw-indirect call for the whole planet per frame.
+
+use crate::lod::{FRAMES_IN_FLIGHT, TileGpu};
+use crate::mesh::{self, TILE_VERTS, Vertex};
+use ash::{Device, Entry, Instance, khr, vk};
+use std::ffi::CStr;
+use std::path::{Path, PathBuf};
+use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+use winit::window::Window;
+
+pub const MAX_DRAWS: usize = 8192;
+pub const ARENA_SLOTS: u32 = 6144; // × 19.5 KB ≈ 117 MB of vertex memory
+const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
+const FIF: usize = FRAMES_IN_FLIGHT as usize;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Push {
+    pub view_proj: [[f32; 4]; 4],
+    pub sun_dir: [f32; 4],
+    pub target: [f32; 4],
+    pub params: [f32; 4],
+}
+
+pub struct Buffer {
+    pub buf: vk::Buffer,
+    mem: vk::DeviceMemory,
+    pub ptr: *mut u8,
+}
+
+struct Frame {
+    pool: vk::CommandPool,
+    cmd: vk::CommandBuffer,
+    image_available: vk::Semaphore,
+    fence: vk::Fence,
+    tiles: Buffer,
+    indirect: Buffer,
+    desc: vk::DescriptorSet,
+}
+
+struct Swapchain {
+    handle: vk::SwapchainKHR,
+    images: Vec<vk::Image>,
+    views: Vec<vk::ImageView>,
+    render_done: Vec<vk::Semaphore>,
+    format: vk::Format,
+    extent: vk::Extent2D,
+    depth_image: vk::Image,
+    depth_mem: vk::DeviceMemory,
+    depth_view: vk::ImageView,
+}
+
+pub struct Gpu {
+    _entry: Entry,
+    instance: Instance,
+    surface_fn: khr::surface::Instance,
+    surface: vk::SurfaceKHR,
+    pdev: vk::PhysicalDevice,
+    device: Device,
+    queue: vk::Queue,
+    swapchain_fn: khr::swapchain::Device,
+    sc: Swapchain,
+    mem_props: vk::PhysicalDeviceMemoryProperties,
+    dsl: vk::DescriptorSetLayout,
+    dpool: vk::DescriptorPool,
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    frames: Vec<Frame>,
+    index_buf: Buffer,
+    pub arena: Buffer,
+    index_count: u32,
+    mdi: bool,
+    frame_idx: usize,
+    pub needs_resize: bool,
+    pub gpu_name: String,
+    capture_buf: Option<(Buffer, u64)>,
+}
+
+fn find_mem(props: &vk::PhysicalDeviceMemoryProperties, bits: u32, flags: vk::MemoryPropertyFlags) -> Option<u32> {
+    (0..props.memory_type_count)
+        .find(|&i| bits & (1 << i) != 0 && props.memory_types[i as usize].property_flags.contains(flags))
+}
+
+impl Gpu {
+    pub fn new(window: &Window) -> Self {
+        unsafe {
+            let entry = Entry::load().expect("Vulkan loader not found");
+            let display = window.display_handle().unwrap().as_raw();
+            let whandle = window.window_handle().unwrap().as_raw();
+            let exts = ash_window::enumerate_required_extensions(display).unwrap();
+            let app = vk::ApplicationInfo::default()
+                .application_name(c"trial-universe")
+                .engine_name(c"voxel-planet")
+                .api_version(vk::API_VERSION_1_3);
+            let instance = entry
+                .create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(exts), None)
+                .expect("vkCreateInstance");
+            let surface = ash_window::create_surface(&entry, &instance, display, whandle, None).unwrap();
+            let surface_fn = khr::surface::Instance::new(&entry, &instance);
+
+            // Physical device: Vulkan 1.3, graphics+present queue; prefer discrete.
+            let mut best = None;
+            for pdev in instance.enumerate_physical_devices().unwrap() {
+                let props = instance.get_physical_device_properties(pdev);
+                if props.api_version < vk::API_VERSION_1_3 {
+                    continue;
+                }
+                let qf = instance.get_physical_device_queue_family_properties(pdev);
+                let Some(qfi) = (0..qf.len() as u32).find(|&i| {
+                    qf[i as usize].queue_flags.contains(vk::QueueFlags::GRAPHICS)
+                        && surface_fn.get_physical_device_surface_support(pdev, i, surface).unwrap_or(false)
+                }) else {
+                    continue;
+                };
+                let score = if props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU { 2 } else { 1 };
+                if best.as_ref().is_none_or(|&(s, _, _)| score > s) {
+                    best = Some((score, pdev, qfi));
+                }
+            }
+            let (_, pdev, qfi) = best.expect("no Vulkan 1.3 GPU with presentation support");
+            let props = instance.get_physical_device_properties(pdev);
+            let gpu_name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().into_owned();
+            let feats = instance.get_physical_device_features(pdev);
+            let mdi = feats.multi_draw_indirect == vk::TRUE;
+
+            let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true);
+            let base = vk::PhysicalDeviceFeatures::default().multi_draw_indirect(mdi);
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().features(base).push_next(&mut f13);
+            let prio = [1.0f32];
+            let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(qfi).queue_priorities(&prio)];
+            let dexts = [khr::swapchain::NAME.as_ptr()];
+            let device = instance
+                .create_device(
+                    pdev,
+                    &vk::DeviceCreateInfo::default().queue_create_infos(&qci).enabled_extension_names(&dexts).push_next(&mut f2),
+                    None,
+                )
+                .expect("vkCreateDevice");
+            let queue = device.get_device_queue(qfi, 0);
+            let swapchain_fn = khr::swapchain::Device::new(&instance, &device);
+            let mem_props = instance.get_physical_device_memory_properties(pdev);
+
+            // Descriptors / pipeline layout.
+            let binding = [vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::VERTEX)];
+            let dsl = device
+                .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding), None)
+                .unwrap();
+            let pool_sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: FIF as u32 }];
+            let dpool = device
+                .create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default().max_sets(FIF as u32).pool_sizes(&pool_sizes),
+                    None,
+                )
+                .unwrap();
+            let pcr = [vk::PushConstantRange {
+                stage_flags: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                offset: 0,
+                size: std::mem::size_of::<Push>() as u32,
+            }];
+            let dsls = [dsl];
+            let layout = device
+                .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&dsls).push_constant_ranges(&pcr), None)
+                .unwrap();
+
+            let mut gpu = Gpu {
+                _entry: entry,
+                instance,
+                surface_fn,
+                surface,
+                pdev,
+                device,
+                queue,
+                swapchain_fn,
+                sc: Swapchain {
+                    handle: vk::SwapchainKHR::null(),
+                    images: vec![],
+                    views: vec![],
+                    render_done: vec![],
+                    format: vk::Format::UNDEFINED,
+                    extent: vk::Extent2D::default(),
+                    depth_image: vk::Image::null(),
+                    depth_mem: vk::DeviceMemory::null(),
+                    depth_view: vk::ImageView::null(),
+                },
+                mem_props,
+                dsl,
+                dpool,
+                layout,
+                pipeline: vk::Pipeline::null(),
+                frames: vec![],
+                index_buf: Buffer { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut() },
+                arena: Buffer { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut() },
+                index_count: 0,
+                mdi,
+                frame_idx: 0,
+                needs_resize: false,
+                gpu_name,
+                capture_buf: None,
+            };
+            let size = window.inner_size();
+            gpu.create_swapchain(size.width, size.height);
+            gpu.create_pipeline();
+
+            // Geometry: shared index buffer + vertex slot arena. Host-visible so mesher
+            // threads write straight into it; device-local too when the GPU offers it
+            // (UMA / resizable BAR).
+            let idx = mesh::tile_indices();
+            gpu.index_count = idx.len() as u32;
+            gpu.index_buf = gpu.host_buffer((idx.len() * 2) as u64, vk::BufferUsageFlags::INDEX_BUFFER);
+            std::ptr::copy_nonoverlapping(idx.as_ptr() as *const u8, gpu.index_buf.ptr, idx.len() * 2);
+            let arena_size = ARENA_SLOTS as u64 * (TILE_VERTS * std::mem::size_of::<Vertex>()) as u64;
+            gpu.arena = gpu.host_buffer(arena_size, vk::BufferUsageFlags::VERTEX_BUFFER);
+
+            for _ in 0..FIF {
+                let pool = gpu
+                    .device
+                    .create_command_pool(
+                        &vk::CommandPoolCreateInfo::default()
+                            .queue_family_index(qfi)
+                            .flags(vk::CommandPoolCreateFlags::TRANSIENT),
+                        None,
+                    )
+                    .unwrap();
+                let cmd = gpu
+                    .device
+                    .allocate_command_buffers(
+                        &vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1),
+                    )
+                    .unwrap()[0];
+                let image_available = gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).unwrap();
+                let fence = gpu
+                    .device
+                    .create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None)
+                    .unwrap();
+                let tiles = gpu.host_buffer(
+                    (MAX_DRAWS * std::mem::size_of::<TileGpu>()) as u64,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                );
+                let indirect = gpu.host_buffer(
+                    (MAX_DRAWS * std::mem::size_of::<vk::DrawIndexedIndirectCommand>()) as u64,
+                    vk::BufferUsageFlags::INDIRECT_BUFFER,
+                );
+                let dsls = [dsl];
+                let desc = gpu
+                    .device
+                    .allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(dpool).set_layouts(&dsls))
+                    .unwrap()[0];
+                let bi = [vk::DescriptorBufferInfo { buffer: tiles.buf, offset: 0, range: vk::WHOLE_SIZE }];
+                gpu.device.update_descriptor_sets(
+                    &[vk::WriteDescriptorSet::default()
+                        .dst_set(desc)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&bi)],
+                    &[],
+                );
+                gpu.frames.push(Frame { pool, cmd, image_available, fence, tiles, indirect, desc });
+            }
+            gpu
+        }
+    }
+
+    unsafe fn host_buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Buffer {
+        unsafe {
+            let buf = self
+                .device
+                .create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage), None)
+                .unwrap();
+            let req = self.device.get_buffer_memory_requirements(buf);
+            let hv = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let mut mem = None;
+            for flags in [hv | vk::MemoryPropertyFlags::DEVICE_LOCAL, hv] {
+                if let Some(t) = find_mem(&self.mem_props, req.memory_type_bits, flags) {
+                    let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(t);
+                    if let Ok(m) = self.device.allocate_memory(&ai, None) {
+                        mem = Some(m);
+                        break;
+                    }
+                }
+            }
+            let mem = mem.expect("out of host-visible memory");
+            self.device.bind_buffer_memory(buf, mem, 0).unwrap();
+            let ptr = self.device.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).unwrap() as *mut u8;
+            Buffer { buf, mem, ptr }
+        }
+    }
+
+    unsafe fn destroy_buffer(&self, b: &Buffer) {
+        unsafe {
+            self.device.destroy_buffer(b.buf, None);
+            self.device.free_memory(b.mem, None);
+        }
+    }
+
+    fn create_swapchain(&mut self, w: u32, h: u32) {
+        unsafe {
+            let caps = self.surface_fn.get_physical_device_surface_capabilities(self.pdev, self.surface).unwrap();
+            let formats = self.surface_fn.get_physical_device_surface_formats(self.pdev, self.surface).unwrap();
+            let fmt = formats
+                .iter()
+                .find(|f| {
+                    matches!(f.format, vk::Format::B8G8R8A8_SRGB | vk::Format::R8G8B8A8_SRGB)
+                        && f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
+                })
+                .copied()
+                .unwrap_or(formats[0]);
+            let extent = if caps.current_extent.width != u32::MAX {
+                caps.current_extent
+            } else {
+                vk::Extent2D {
+                    width: w.clamp(caps.min_image_extent.width, caps.max_image_extent.width),
+                    height: h.clamp(caps.min_image_extent.height, caps.max_image_extent.height),
+                }
+            };
+            let mut count = caps.min_image_count + 1;
+            if caps.max_image_count > 0 {
+                count = count.min(caps.max_image_count);
+            }
+            let mut usage = vk::ImageUsageFlags::COLOR_ATTACHMENT;
+            if caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC) {
+                usage |= vk::ImageUsageFlags::TRANSFER_SRC;
+            }
+            let old = self.sc.handle;
+            let ci = vk::SwapchainCreateInfoKHR::default()
+                .surface(self.surface)
+                .min_image_count(count)
+                .image_format(fmt.format)
+                .image_color_space(fmt.color_space)
+                .image_extent(extent)
+                .image_array_layers(1)
+                .image_usage(usage)
+                .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .pre_transform(caps.current_transform)
+                .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
+                .present_mode(vk::PresentModeKHR::FIFO)
+                .clipped(true)
+                .old_swapchain(old);
+            let handle = self.swapchain_fn.create_swapchain(&ci, None).unwrap();
+            if old != vk::SwapchainKHR::null() {
+                self.swapchain_fn.destroy_swapchain(old, None);
+            }
+            let images = self.swapchain_fn.get_swapchain_images(handle).unwrap();
+            let views = images
+                .iter()
+                .map(|&img| {
+                    self.device
+                        .create_image_view(
+                            &vk::ImageViewCreateInfo::default()
+                                .image(img)
+                                .view_type(vk::ImageViewType::TYPE_2D)
+                                .format(fmt.format)
+                                .subresource_range(color_range()),
+                            None,
+                        )
+                        .unwrap()
+                })
+                .collect();
+            let render_done = images
+                .iter()
+                .map(|_| self.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).unwrap())
+                .collect();
+
+            let depth_image = self
+                .device
+                .create_image(
+                    &vk::ImageCreateInfo::default()
+                        .image_type(vk::ImageType::TYPE_2D)
+                        .format(DEPTH_FORMAT)
+                        .extent(vk::Extent3D { width: extent.width, height: extent.height, depth: 1 })
+                        .mip_levels(1)
+                        .array_layers(1)
+                        .samples(vk::SampleCountFlags::TYPE_1)
+                        .tiling(vk::ImageTiling::OPTIMAL)
+                        .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT),
+                    None,
+                )
+                .unwrap();
+            let req = self.device.get_image_memory_requirements(depth_image);
+            let t = find_mem(&self.mem_props, req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                .or_else(|| find_mem(&self.mem_props, req.memory_type_bits, vk::MemoryPropertyFlags::empty()))
+                .unwrap();
+            let depth_mem = self
+                .device
+                .allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(t), None)
+                .unwrap();
+            self.device.bind_image_memory(depth_image, depth_mem, 0).unwrap();
+            let depth_view = self
+                .device
+                .create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(depth_image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(DEPTH_FORMAT)
+                        .subresource_range(depth_range()),
+                    None,
+                )
+                .unwrap();
+            self.sc = Swapchain {
+                handle,
+                images,
+                views,
+                render_done,
+                format: fmt.format,
+                extent,
+                depth_image,
+                depth_mem,
+                depth_view,
+            };
+        }
+    }
+
+    unsafe fn destroy_swapchain_resources(&mut self) {
+        unsafe {
+            for &v in &self.sc.views {
+                self.device.destroy_image_view(v, None);
+            }
+            for &s in &self.sc.render_done {
+                self.device.destroy_semaphore(s, None);
+            }
+            self.device.destroy_image_view(self.sc.depth_view, None);
+            self.device.destroy_image(self.sc.depth_image, None);
+            self.device.free_memory(self.sc.depth_mem, None);
+        }
+    }
+
+    pub fn resize(&mut self, w: u32, h: u32) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        unsafe {
+            self.device.device_wait_idle().unwrap();
+            self.destroy_swapchain_resources();
+        }
+        self.create_swapchain(w, h);
+        self.needs_resize = false;
+    }
+
+    pub fn extent(&self) -> (u32, u32) {
+        (self.sc.extent.width, self.sc.extent.height)
+    }
+
+    fn create_pipeline(&mut self) {
+        unsafe {
+            let load = |bytes: &[u8]| {
+                let code = ash::util::read_spv(&mut std::io::Cursor::new(bytes)).unwrap();
+                self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).unwrap()
+            };
+            let vs = load(include_bytes!(concat!(env!("OUT_DIR"), "/terrain.vert.spv")));
+            let fs = load(include_bytes!(concat!(env!("OUT_DIR"), "/terrain.frag.spv")));
+            let stages = [
+                vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
+                vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fs).name(c"main"),
+            ];
+            let bindings = [vk::VertexInputBindingDescription {
+                binding: 0,
+                stride: std::mem::size_of::<Vertex>() as u32,
+                input_rate: vk::VertexInputRate::VERTEX,
+            }];
+            let attrs = [
+                vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R32G32B32_SFLOAT, offset: 0 },
+                vk::VertexInputAttributeDescription { location: 1, binding: 0, format: vk::Format::R16G16_SNORM, offset: 12 },
+            ];
+            let vi = vk::PipelineVertexInputStateCreateInfo::default()
+                .vertex_binding_descriptions(&bindings)
+                .vertex_attribute_descriptions(&attrs);
+            let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+            let rs = vk::PipelineRasterizationStateCreateInfo::default()
+                .polygon_mode(vk::PolygonMode::FILL)
+                .cull_mode(vk::CullModeFlags::BACK)
+                .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+                .line_width(1.0);
+            let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+            let ds = vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(true)
+                .depth_write_enable(true)
+                .depth_compare_op(vk::CompareOp::GREATER); // reversed Z
+            let cba = [vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA)];
+            let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&cba);
+            let dyns = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+            let dy = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyns);
+            let cfmt = [self.sc.format];
+            let mut rendering = vk::PipelineRenderingCreateInfo::default()
+                .color_attachment_formats(&cfmt)
+                .depth_attachment_format(DEPTH_FORMAT);
+            let ci = vk::GraphicsPipelineCreateInfo::default()
+                .stages(&stages)
+                .vertex_input_state(&vi)
+                .input_assembly_state(&ia)
+                .viewport_state(&vp)
+                .rasterization_state(&rs)
+                .multisample_state(&ms)
+                .depth_stencil_state(&ds)
+                .color_blend_state(&cb)
+                .dynamic_state(&dy)
+                .layout(self.layout)
+                .push_next(&mut rendering);
+            self.pipeline = self
+                .device
+                .create_graphics_pipelines(vk::PipelineCache::null(), &[ci], None)
+                .map_err(|e| e.1)
+                .unwrap()[0];
+            self.device.destroy_shader_module(vs, None);
+            self.device.destroy_shader_module(fs, None);
+        }
+    }
+
+    /// Wait until this frame's resources are free again. Must precede `upload`.
+    pub fn begin_frame(&mut self) {
+        let f = &self.frames[self.frame_idx];
+        unsafe { self.device.wait_for_fences(&[f.fence], true, u64::MAX).unwrap() };
+    }
+
+    pub fn upload(&mut self, tiles: &[TileGpu], slots: &[u32]) -> u32 {
+        let n = tiles.len().min(MAX_DRAWS);
+        let f = &self.frames[self.frame_idx];
+        unsafe {
+            std::ptr::copy_nonoverlapping(tiles.as_ptr(), f.tiles.ptr as *mut TileGpu, n);
+            let cmds = std::slice::from_raw_parts_mut(f.indirect.ptr as *mut vk::DrawIndexedIndirectCommand, n);
+            for (i, c) in cmds.iter_mut().enumerate() {
+                *c = vk::DrawIndexedIndirectCommand {
+                    index_count: self.index_count,
+                    instance_count: 1,
+                    first_index: 0,
+                    vertex_offset: (slots[i] as usize * TILE_VERTS) as i32,
+                    first_instance: i as u32, // -> gl_InstanceIndex = per-draw tile record
+                };
+            }
+        }
+        n as u32
+    }
+
+    /// Record, submit and present. Returns the path written if a capture was taken.
+    pub fn end_frame(&mut self, push: &Push, draws: u32, capture: Option<&Path>) -> Option<PathBuf> {
+        if self.needs_resize {
+            return None;
+        }
+        let fi = self.frame_idx;
+        let (cmd, sem, fence, desc, indirect) = {
+            let f = &self.frames[fi];
+            (f.cmd, f.image_available, f.fence, f.desc, f.indirect.buf)
+        };
+        unsafe {
+            let image_index = match self.swapchain_fn.acquire_next_image(self.sc.handle, u64::MAX, sem, vk::Fence::null()) {
+                Ok((i, sub)) => {
+                    self.needs_resize |= sub;
+                    i
+                }
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                    self.needs_resize = true;
+                    return None;
+                }
+                Err(e) => panic!("acquire: {e:?}"),
+            };
+            let image = self.sc.images[image_index as usize];
+            let capture = capture.filter(|_| self.can_capture());
+            self.device.reset_fences(&[fence]).unwrap();
+            self.device
+                .reset_command_pool(self.frames[fi].pool, vk::CommandPoolResetFlags::empty())
+                .unwrap();
+            let d = &self.device;
+            d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))
+                .unwrap();
+
+            let pre = [
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                    .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                    .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .image(image)
+                    .subresource_range(color_range()),
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS)
+                    .src_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                    .dst_stage_mask(
+                        vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+                    )
+                    .dst_access_mask(
+                        vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ,
+                    )
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                    .image(self.sc.depth_image)
+                    .subresource_range(depth_range()),
+            ];
+            d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&pre));
+
+            let color = [vk::RenderingAttachmentInfo::default()
+                .image_view(self.sc.views[image_index as usize])
+                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(vk::ClearValue { color: vk::ClearColorValue { float32: [0.002, 0.003, 0.008, 1.0] } })];
+            let depth = vk::RenderingAttachmentInfo::default()
+                .image_view(self.sc.depth_view)
+                .image_layout(vk::ImageLayout::DEPTH_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 } });
+            let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: self.sc.extent };
+            d.cmd_begin_rendering(
+                cmd,
+                &vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&color).depth_attachment(&depth),
+            );
+            d.cmd_set_viewport(
+                cmd,
+                0,
+                &[vk::Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: self.sc.extent.width as f32,
+                    height: self.sc.extent.height as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }],
+            );
+            d.cmd_set_scissor(cmd, 0, &[area]);
+            if draws > 0 {
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
+                d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[desc], &[]);
+                d.cmd_bind_vertex_buffers(cmd, 0, &[self.arena.buf], &[0]);
+                d.cmd_bind_index_buffer(cmd, self.index_buf.buf, 0, vk::IndexType::UINT16);
+                let bytes = std::slice::from_raw_parts(push as *const Push as *const u8, std::mem::size_of::<Push>());
+                d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, bytes);
+                let stride = std::mem::size_of::<vk::DrawIndexedIndirectCommand>() as u32;
+                if self.mdi {
+                    d.cmd_draw_indexed_indirect(cmd, indirect, 0, draws, stride);
+                } else {
+                    for i in 0..draws {
+                        d.cmd_draw_indexed_indirect(cmd, indirect, (i * stride) as u64, 1, stride);
+                    }
+                }
+            }
+            d.cmd_end_rendering(cmd);
+
+            if capture.is_some() {
+                self.record_capture(cmd, image);
+            } else {
+                let post = [vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                    .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                    .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                    .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+                    .image(image)
+                    .subresource_range(color_range())];
+                self.device.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&post));
+            }
+            self.device.end_command_buffer(cmd).unwrap();
+
+            let render_done = self.sc.render_done[image_index as usize];
+            let waits = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(sem)
+                .stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)];
+            let signals = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(render_done)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+            let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
+            let submit = vk::SubmitInfo2::default()
+                .wait_semaphore_infos(&waits)
+                .command_buffer_infos(&cbs)
+                .signal_semaphore_infos(&signals);
+            self.device.queue_submit2(self.queue, &[submit], fence).unwrap();
+
+            let swapchains = [self.sc.handle];
+            let indices = [image_index];
+            let wait = [render_done];
+            match self.swapchain_fn.queue_present(
+                self.queue,
+                &vk::PresentInfoKHR::default().wait_semaphores(&wait).swapchains(&swapchains).image_indices(&indices),
+            ) {
+                Ok(sub) => self.needs_resize |= sub,
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.needs_resize = true,
+                Err(e) => panic!("present: {e:?}"),
+            }
+            self.frame_idx = (self.frame_idx + 1) % FIF;
+
+            if let Some(path) = capture {
+                self.device.wait_for_fences(&[fence], true, u64::MAX).unwrap();
+                self.write_capture(path);
+                return Some(path.to_path_buf());
+            }
+        }
+        None
+    }
+
+    fn can_capture(&self) -> bool {
+        // Swapchain was created with TRANSFER_SRC when supported.
+        unsafe {
+            self.surface_fn
+                .get_physical_device_surface_capabilities(self.pdev, self.surface)
+                .map(|c| c.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC))
+                .unwrap_or(false)
+        }
+    }
+
+    unsafe fn record_capture(&mut self, cmd: vk::CommandBuffer, image: vk::Image) {
+        unsafe {
+            let size = self.sc.extent.width as u64 * self.sc.extent.height as u64 * 4;
+            if self.capture_buf.as_ref().is_none_or(|b| b.1 < size) {
+                if let Some((b, _)) = self.capture_buf.take() {
+                    self.destroy_buffer(&b);
+                }
+                self.capture_buf = Some((self.host_buffer(size, vk::BufferUsageFlags::TRANSFER_DST), size));
+            }
+            let buf = self.capture_buf.as_ref().unwrap().0.buf;
+            let d = &self.device;
+            let b1 = [vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .image(image)
+                .subresource_range(color_range())];
+            d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&b1));
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D { width: self.sc.extent.width, height: self.sc.extent.height, depth: 1 });
+            d.cmd_copy_image_to_buffer(cmd, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buf, &[region]);
+            let b2 = [vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+                .image(image)
+                .subresource_range(color_range())];
+            let mb = [vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+            d.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&b2).memory_barriers(&mb));
+        }
+    }
+
+    fn write_capture(&self, path: &Path) {
+        let (w, h) = (self.sc.extent.width as usize, self.sc.extent.height as usize);
+        let src = unsafe { std::slice::from_raw_parts(self.capture_buf.as_ref().unwrap().0.ptr, w * h * 4) };
+        let bgr = matches!(self.sc.format, vk::Format::B8G8R8A8_SRGB | vk::Format::B8G8R8A8_UNORM);
+        let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+        out.reserve(w * h * 3);
+        for px in src.chunks_exact(4) {
+            if bgr {
+                out.extend_from_slice(&[px[2], px[1], px[0]]);
+            } else {
+                out.extend_from_slice(&px[..3]);
+            }
+        }
+        std::fs::write(path, out).expect("write capture");
+    }
+}
+
+fn color_range() -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 }
+}
+fn depth_range() -> vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::DEPTH, ..color_range() }
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            for f in &self.frames {
+                self.device.destroy_command_pool(f.pool, None);
+                self.device.destroy_semaphore(f.image_available, None);
+                self.device.destroy_fence(f.fence, None);
+                self.destroy_buffer(&f.tiles);
+                self.destroy_buffer(&f.indirect);
+            }
+            if let Some((b, _)) = &self.capture_buf {
+                self.destroy_buffer(b);
+            }
+            self.destroy_buffer(&self.index_buf);
+            self.destroy_buffer(&self.arena);
+            self.device.destroy_pipeline(self.pipeline, None);
+            self.device.destroy_pipeline_layout(self.layout, None);
+            self.device.destroy_descriptor_pool(self.dpool, None);
+            self.device.destroy_descriptor_set_layout(self.dsl, None);
+            self.destroy_swapchain_resources();
+            self.swapchain_fn.destroy_swapchain(self.sc.handle, None);
+            self.device.destroy_device(None);
+            self.surface_fn.destroy_surface(self.surface, None);
+            self.instance.destroy_instance(None);
+        }
+    }
+}

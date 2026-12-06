@@ -1,0 +1,427 @@
+mod camera;
+mod gpu;
+mod lod;
+mod mesh;
+mod planet;
+
+use camera::Camera;
+use glam::DVec3;
+use gpu::{Gpu, Push};
+use lod::{Lod, TileGpu, View};
+use planet::{FACES, RADIUS, VOXEL};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{CursorGrabMode, Window, WindowId};
+
+const NUDGE: i32 = 16; // corner move per key press, in units of Q (127 = 0.25 voxel)
+
+struct Args {
+    preset: u32,
+    screenshot: Option<PathBuf>,
+    max_frames: u64,
+    demo_edits: bool,
+    bench: u64,
+}
+
+fn parse_args() -> Args {
+    let mut a = Args { preset: 1, screenshot: None, max_frames: 600, demo_edits: false, bench: 0 };
+    let mut it = std::env::args().skip(1);
+    while let Some(s) = it.next() {
+        match s.as_str() {
+            "--preset" => a.preset = it.next().and_then(|v| v.parse().ok()).unwrap_or(1),
+            "--screenshot" => a.screenshot = it.next().map(PathBuf::from),
+            "--bench" => a.bench = it.next().and_then(|v| v.parse().ok()).unwrap_or(600),
+            "--demo-edits" => a.demo_edits = true,
+            "--max-frames" => a.max_frames = it.next().and_then(|v| v.parse().ok()).unwrap_or(600),
+            _ => eprintln!("unknown argument: {s}"),
+        }
+    }
+    a
+}
+
+struct Target {
+    face: usize,
+    node: [i64; 3],
+}
+
+struct App {
+    args: Args,
+    window: Option<Arc<Window>>,
+    gpu: Option<Gpu>,
+    lod: Option<Lod>,
+    cam: Camera,
+    keys: HashSet<KeyCode>,
+    grabbed: bool,
+    grid: bool,
+    last: Instant,
+    title_t: f64,
+    frames_since_title: u32,
+    frame: u64,
+    idle_frames: u32,
+    target: Option<Target>,
+    want_shot: bool,
+    draws: Vec<TileGpu>,
+    slots: Vec<u32>,
+    lod_us: f64,
+    bench_start: Instant,
+}
+
+fn fmt_len(m: f64) -> String {
+    if m >= 1000.0 {
+        format!("{:.2} km", m / 1000.0)
+    } else if m >= 1.0 {
+        format!("{m:.2} m")
+    } else if m >= 0.01 {
+        format!("{:.1} cm", m * 100.0)
+    } else {
+        format!("{:.2} mm", m * 1000.0)
+    }
+}
+
+impl App {
+    fn set_grab(&mut self, on: bool) {
+        let Some(w) = &self.window else { return };
+        if on {
+            let ok = w.set_cursor_grab(CursorGrabMode::Locked).or_else(|_| w.set_cursor_grab(CursorGrabMode::Confined));
+            if ok.is_err() {
+                return;
+            }
+        } else {
+            let _ = w.set_cursor_grab(CursorGrabMode::None);
+        }
+        w.set_cursor_visible(!on);
+        self.grabbed = on;
+    }
+
+    fn pick(&mut self) {
+        // Ray from the camera through the crosshair against the sphere (corner offsets
+        // are ≤ 0.6 mm, negligible for picking).
+        let (p, d) = (self.cam.pos, self.cam.fwd());
+        let b = p.dot(d);
+        let c = p.length_squared() - RADIUS * RADIUS;
+        let disc = b * b - c;
+        self.target = None;
+        if disc >= 0.0 {
+            let t = -b - disc.sqrt();
+            if t > 0.0 {
+                let (face, node) = planet::nearest_node(p + d * t);
+                self.target = Some(Target { face, node });
+            }
+        }
+    }
+
+    fn edit(&mut self, key: KeyCode) {
+        let Some(t) = &self.target else { return };
+        let Some(lod) = &mut self.lod else { return };
+        let f = FACES[t.face];
+        let mut d = [0i32; 4];
+        match key {
+            KeyCode::KeyE => d[3] = NUDGE,
+            KeyCode::KeyQ => d[3] = -NUDGE,
+            KeyCode::ArrowRight => d[f.u] = NUDGE,
+            KeyCode::ArrowLeft => d[f.u] = -NUDGE,
+            KeyCode::ArrowUp => d[f.v] = NUDGE,
+            KeyCode::ArrowDown => d[f.v] = -NUDGE,
+            KeyCode::KeyR => {
+                lod.edits.write().unwrap().reset(t.node, 0);
+                lod.invalidate_node(t.node);
+                return;
+            }
+            _ => return,
+        }
+        lod.edits.write().unwrap().nudge(t.node, 0, d);
+        lod.invalidate_node(t.node);
+    }
+
+    /// Demo: deform a 13×13 patch of corners under the crosshair (bump + twist), each
+    /// corner pushed to its 0.25-voxel limit at most.
+    fn demo_edits(&mut self) {
+        let (Some(t), Some(lod)) = (&self.target, &mut self.lod) else { return };
+        let f = FACES[t.face];
+        let (ci, cj) = (t.node[f.u], t.node[f.v]);
+        let mut touched = Vec::new();
+        {
+            let mut e = lod.edits.write().unwrap();
+            for dj in -6i64..=6 {
+                for di in -6i64..=6 {
+                    let r = ((di * di + dj * dj) as f64).sqrt() / 6.0;
+                    if r > 1.0 {
+                        continue;
+                    }
+                    let c = planet::face_to_cube(t.face, ci + di, cj + dj);
+                    let bump = ((1.0 - r) * 127.0) as i32;
+                    let mut d = [0i32; 4];
+                    d[3] = if (di + dj) % 2 == 0 { bump } else { -bump / 2 };
+                    d[f.u] = (-dj as f64 / 6.0 * 127.0) as i32;
+                    d[f.v] = (di as f64 / 6.0 * 127.0) as i32;
+                    e.nudge(c, 0, d);
+                    touched.push(c);
+                }
+            }
+        }
+        for c in touched {
+            lod.invalidate_node(c);
+        }
+    }
+
+    fn redraw(&mut self, el: &ActiveEventLoop) {
+        let now = Instant::now();
+        let dt = (now - self.last).as_secs_f64().min(0.1);
+        self.last = now;
+        self.frame += 1;
+
+        let k = |c| self.keys.contains(&c) as i32 as f64;
+        let m = DVec3::new(
+            k(KeyCode::KeyD) - k(KeyCode::KeyA),
+            k(KeyCode::Space) - k(KeyCode::KeyC) - k(KeyCode::ControlLeft),
+            k(KeyCode::KeyW) - k(KeyCode::KeyS),
+        );
+        let mut m = m;
+        if self.args.bench > 0 {
+            m.z = 1.0; // fly forward continuously: worst case for streaming
+        }
+        let boost = self.keys.contains(&KeyCode::ShiftLeft);
+        self.cam.update(m, boost, dt);
+        self.pick();
+        if self.args.demo_edits && self.frame == 2 {
+            self.demo_edits();
+        }
+
+        let (Some(gpu), Some(lod), Some(window)) = (&mut self.gpu, &mut self.lod, &self.window) else { return };
+        if gpu.needs_resize {
+            let s = window.inner_size();
+            gpu.resize(s.width, s.height);
+        }
+        let (w, h) = gpu.extent();
+        if w == 0 || h == 0 {
+            return;
+        }
+        gpu.begin_frame();
+        let view = View {
+            pos: self.cam.pos,
+            fwd: self.cam.fwd(),
+            right: self.cam.right(),
+            up: self.cam.up(),
+            tan_half_fov_y: (self.cam.fov_y * 0.5).tan(),
+            aspect: w as f64 / h as f64,
+            viewport_h: h as f64,
+        };
+        let t0 = Instant::now();
+        lod.update(&view, &mut self.draws, &mut self.slots);
+        self.lod_us += t0.elapsed().as_secs_f64() * 1e6;
+        if self.args.bench > 0 && self.frame == self.args.bench {
+            let secs = (now - self.bench_start).as_secs_f64();
+            println!(
+                "bench: {} frames in {:.2}s = {:.0} fps | LOD+cull CPU {:.0} µs/frame | last frame: {} tiles, alt {}",
+                self.frame,
+                secs,
+                self.frame as f64 / secs,
+                self.lod_us / self.frame as f64,
+                lod.stats.drawn,
+                fmt_len(self.cam.altitude())
+            );
+            el.exit();
+        }
+        let n = gpu.upload(&self.draws, &self.slots);
+
+        let target = match &self.target {
+            Some(t) => {
+                let off = lod.edits.read().unwrap().get(t.node, 0);
+                let rel = (planet::node_position(t.node, 0, off) - self.cam.pos).as_vec3();
+                [rel.x, rel.y, rel.z, (VOXEL * 0.12) as f32]
+            }
+            None => [0.0; 4],
+        };
+        let sun = DVec3::new(0.55, 0.45, 0.70).normalize().as_vec3();
+        let push = Push {
+            view_proj: self.cam.view_proj(w as f32 / h as f32).to_cols_array_2d(),
+            sun_dir: [sun.x, sun.y, sun.z, 0.0],
+            target,
+            params: [w as f32, h as f32, self.grid as u32 as f32, VOXEL as f32],
+        };
+
+        // Headless-ish capture mode: wait for streaming to settle, then shoot and quit.
+        let mut shot = None;
+        if let Some(p) = &self.args.screenshot {
+            self.idle_frames = if lod.idle() { self.idle_frames + 1 } else { 0 };
+            if self.idle_frames > 5 || self.frame >= self.args.max_frames {
+                shot = Some(p.clone());
+            }
+        } else if self.want_shot {
+            self.want_shot = false;
+            shot = Some(PathBuf::from(format!("shot-{}.ppm", self.frame)));
+        }
+        if let Some(path) = gpu.end_frame(&push, n, shot.as_deref()) {
+            let s = lod.stats;
+            println!(
+                "captured {} after {} frames | alt {} | drawn {} | cached {} | finest level {}",
+                path.display(),
+                self.frame,
+                fmt_len(self.cam.altitude()),
+                s.drawn,
+                s.cached,
+                s.finest_level
+            );
+            if self.args.screenshot.is_some() {
+                el.exit();
+            }
+        }
+
+        self.frames_since_title += 1;
+        self.title_t += dt;
+        if self.title_t > 0.25 {
+            let s = lod.stats;
+            let edits = lod.edits.read().unwrap().len();
+            window.set_title(&format!(
+                "Planète voxel 1/100 · {:.0} fps · alt {} · vitesse ×{:.2} · tuiles {} affichées / {} en cache / {} en calcul · niveau min {} · coins déplacés {} · LOD {:.0}px · {}",
+                self.frames_since_title as f64 / self.title_t,
+                fmt_len(self.cam.altitude()),
+                self.cam.speed_mult,
+                s.drawn,
+                s.cached,
+                s.in_flight,
+                s.finest_level,
+                edits,
+                lod.threshold_px,
+                gpu.gpu_name,
+            ));
+            self.title_t = 0.0;
+            self.frames_since_title = 0;
+        }
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let window = Arc::new(
+            el.create_window(Window::default_attributes().with_title("Planète voxel").with_inner_size(LogicalSize::new(1600, 900)))
+                .unwrap(),
+        );
+        let gpu = Gpu::new(&window);
+        println!("GPU: {}", gpu.gpu_name);
+        let lod = unsafe { Lod::new(gpu.arena.ptr as *mut mesh::Vertex, gpu::ARENA_SLOTS) };
+        self.gpu = Some(gpu);
+        self.lod = Some(lod);
+        self.window = Some(window);
+        self.last = Instant::now();
+        self.bench_start = self.last;
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::Resized(_) => {
+                if let Some(g) = &mut self.gpu {
+                    g.needs_resize = true;
+                }
+            }
+            WindowEvent::Focused(false) => {
+                self.keys.clear();
+                self.set_grab(false);
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } if !self.grabbed => {
+                self.set_grab(true);
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let y = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y as f64,
+                    MouseScrollDelta::PixelDelta(p) => p.y / 40.0,
+                };
+                self.cam.speed_mult = (self.cam.speed_mult * 1.25f64.powf(y)).clamp(0.01, 100.0);
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let PhysicalKey::Code(code) = event.physical_key else { return };
+                if event.state == ElementState::Released {
+                    self.keys.remove(&code);
+                    return;
+                }
+                self.keys.insert(code);
+                match code {
+                    KeyCode::Escape => self.set_grab(false),
+                    KeyCode::KeyG if !event.repeat => self.grid = !self.grid,
+                    KeyCode::F12 if !event.repeat => self.want_shot = true,
+                    KeyCode::Digit1 => self.cam.preset(1),
+                    KeyCode::Digit2 => self.cam.preset(2),
+                    KeyCode::Digit3 => self.cam.preset(3),
+                    KeyCode::Digit4 => self.cam.preset(4),
+                    KeyCode::Equal | KeyCode::NumpadAdd => {
+                        if let Some(l) = &mut self.lod {
+                            l.threshold_px = (l.threshold_px / 1.25).max(1.0)
+                        }
+                    }
+                    KeyCode::Minus | KeyCode::NumpadSubtract => {
+                        if let Some(l) = &mut self.lod {
+                            l.threshold_px = (l.threshold_px * 1.25).min(64.0)
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        if let Some(l) = &mut self.lod {
+                            l.edits.write().unwrap().clear();
+                            l.invalidate_all();
+                        }
+                    }
+                    c => self.edit(c),
+                }
+            }
+            WindowEvent::RedrawRequested => self.redraw(el),
+            _ => {}
+        }
+    }
+
+    fn device_event(&mut self, _el: &ActiveEventLoop, _id: winit::event::DeviceId, event: DeviceEvent) {
+        if let DeviceEvent::MouseMotion { delta } = event {
+            if self.grabbed {
+                self.cam.look(delta.0 * 0.0022, delta.1 * 0.0022);
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+}
+
+fn main() {
+    let args = parse_args();
+    let mut cam = Camera::new();
+    cam.preset(args.preset);
+    let el = EventLoop::new().unwrap();
+    el.set_control_flow(ControlFlow::Poll);
+    let mut app = App {
+        args,
+        window: None,
+        gpu: None,
+        lod: None,
+        cam,
+        keys: HashSet::new(),
+        grabbed: false,
+        grid: true,
+        last: Instant::now(),
+        title_t: 0.0,
+        frames_since_title: 0,
+        frame: 0,
+        idle_frames: 0,
+        target: None,
+        want_shot: false,
+        draws: Vec::with_capacity(gpu::MAX_DRAWS),
+        slots: Vec::with_capacity(gpu::MAX_DRAWS),
+        lod_us: 0.0,
+        bench_start: Instant::now(),
+    };
+    el.run_app(&mut app).unwrap();
+    // Drop GPU before the window.
+    drop(app.lod.take());
+    drop(app.gpu.take());
+}
