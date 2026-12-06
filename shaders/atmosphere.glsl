@@ -8,16 +8,23 @@
 // the Chapman function, the in-scattering integral is ray-marched with samples
 // concentrated where the air is dense.
 //
+// The aerosols (Mie) are the haze that limits how far one sees: their amount and
+// thickness come from the weather (src/haze.rs), per frame.
+//
 // Requires ATM_R (planet radius, m) to be defined before inclusion.
 // Everything is in the planet frame (origin at the planet centre, metres).
 
 const float PI = 3.14159265;
 const float H_R = 8000.0;            // Rayleigh scale height (m)
-const float H_M = 1200.0;            // Mie scale height (m)
+#ifndef HAZE // passes without the frame uniforms define it themselves
+#include "frame.glsl"
+#define HAZE sh.haze
+#endif
+#define H_M HAZE.y                   // Mie (haze) scale height (m)
 const float ATM_THICK = 80000.0;     // top of the atmosphere (m above sea level)
 const vec3 BETA_R = vec3(5.802, 13.558, 33.1) * 1e-6;     // Rayleigh scattering = extinction
-const float BETA_MS = 3.996e-6;                           // Mie scattering
-const float BETA_ME = 4.440e-6;                           // Mie extinction
+#define BETA_ME HAZE.x                                    // Mie extinction (sea level)
+#define BETA_MS (0.9 * HAZE.x)                         // Mie scattering (albedo 0.9)
 // Ozone absorption (25 km layer), folded into the Rayleigh density: same column
 // (15 km of peak density vs 8 km for air), absorbs orange-red, keeps twilight skies blue.
 const vec3 BETA_O = vec3(0.650, 1.881, 0.085) * 1e-6 * 1.875;

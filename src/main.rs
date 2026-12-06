@@ -2,6 +2,7 @@ mod camera;
 mod clouds;
 mod fields;
 mod gpu;
+mod haze;
 mod lod;
 mod materials;
 mod mesh;
@@ -40,10 +41,12 @@ struct Args {
     clouds: f32,
     /// Extra camera pitch after the preset (degrees, + = up).
     pitch: f64,
+    /// Weather visibility: index into `haze::CONDITIONS`.
+    haze: usize,
 }
 
 fn parse_args() -> Args {
-    let mut a = Args { preset: 1, screenshot: None, max_frames: 600, demo_edits: false, bench: 0, still: false, clouds: 0.0, pitch: 0.0 };
+    let mut a = Args { preset: 1, screenshot: None, max_frames: 600, demo_edits: false, bench: 0, still: false, clouds: 0.0, pitch: 0.0, haze: 0 };
     let mut it = std::env::args().skip(1);
     while let Some(s) = it.next() {
         match s.as_str() {
@@ -53,6 +56,7 @@ fn parse_args() -> Args {
             "--still" => a.still = true,
             "--clouds" => a.clouds = it.next().and_then(|v| v.parse().ok()).unwrap_or(0.0),
             "--pitch" => a.pitch = it.next().and_then(|v| v.parse().ok()).unwrap_or(0.0),
+            "--haze" => a.haze = it.next().and_then(|v| v.parse().ok()).unwrap_or(0) % haze::CONDITIONS.len(),
             "--demo-edits" => a.demo_edits = true,
             "--max-frames" => a.max_frames = it.next().and_then(|v| v.parse().ok()).unwrap_or(600),
             _ => eprintln!("unknown argument: {s}"),
@@ -78,6 +82,8 @@ struct App {
     grid: u32,
     /// Sun shadows (O toggles).
     shadows: bool,
+    /// Weather: index into `haze::CONDITIONS` (V cycles).
+    haze: usize,
     shadow_lists: [Vec<u32>; shadow::CASCADES],
     last: Instant,
     title_t: f64,
@@ -265,6 +271,7 @@ impl App {
             viewport_h: h as f64,
             sun: sun_d,
             shadow_far: if self.shadows { cascades.far } else { -shadow::TERRAIN_SWEEP },
+            haze: haze::CONDITIONS[self.haze],
         };
         let t0 = Instant::now();
         let n_coarse = lod.update(&view, &mut self.draws, &mut self.slots, &mut self.water);
@@ -295,7 +302,7 @@ impl App {
             }
         }
         let n = gpu.upload(&self.draws, &self.slots, &self.water, n_coarse, &self.shadow_lists);
-        gpu.upload_shadows(&cascades.ubo(self.shadows));
+        gpu.upload_shadows(&cascades.ubo(self.shadows, &haze::CONDITIONS[self.haze]));
         if let Some(t) = &mut self.trees {
             let reach = if self.shadows { cascades.reach } else { [-1.0; shadow::CASCADES] };
             t.update(&view, &lod.drawn, lod.sea_level, &reach, &mut self.tree_inst, &mut self.tree_buckets);
@@ -333,6 +340,7 @@ impl App {
             cam_pos: [push.cam_pos[0], push.cam_pos[1], push.cam_pos[2], push.sun_dir[3]], // w: time (wind)
             sun: [sun.x, sun.y, sun.z, self.args.clouds],
             params: [w as f32, h as f32, RADIUS as f32, lod.sea_level as f32],
+            haze: haze::CONDITIONS[self.haze].ubo(),
         };
 
         // Headless-ish capture mode: wait for streaming to settle, then shoot and quit.
@@ -371,7 +379,7 @@ impl App {
             let s = lod.stats;
             let edits = lod.edits.read().unwrap().len();
             window.set_title(&format!(
-                "Planète voxel 1/100 · {:.0} fps · alt {} · vitesse ×{:.2} · tuiles {} affichées / {} en cache / {} en calcul · niveau min {} · arbres {} · rochers {} · coins déplacés {} · mer {:+.0} m · LOD {:.0}px · {}",
+                "Planète voxel 1/100 · {:.0} fps · alt {} · vitesse ×{:.2} · tuiles {} affichées / {} en cache / {} en calcul · niveau min {} · arbres {} · rochers {} · coins déplacés {} · mer {:+.0} m · visibilité {} · LOD {:.0}px · {}",
                 self.frames_since_title as f64 / self.title_t,
                 fmt_len(self.cam.altitude()),
                 self.cam.speed_mult,
@@ -383,6 +391,7 @@ impl App {
                 self.rocks.as_ref().map_or(0, |r| r.stats.rocks),
                 edits,
                 lod.sea_level,
+                haze::CONDITIONS[self.haze].name,
                 lod.threshold_px,
                 gpu.gpu_name,
             ));
@@ -472,6 +481,7 @@ impl ApplicationHandler for App {
                     KeyCode::Escape => self.set_grab(false),
                     KeyCode::KeyG if !event.repeat => self.grid = (self.grid + 1) % 3,
                     KeyCode::KeyO if !event.repeat => self.shadows = !self.shadows,
+                    KeyCode::KeyV if !event.repeat => self.haze = (self.haze + 1) % haze::CONDITIONS.len(),
                     KeyCode::F12 if !event.repeat => self.want_shot = true,
                     KeyCode::KeyK => self.args.clouds = (self.args.clouds - 0.05).max(-1.0),
                     KeyCode::KeyL => self.args.clouds = (self.args.clouds + 0.05).min(1.0),
@@ -537,6 +547,7 @@ fn main() {
     cam.look(0.0, -args.pitch.to_radians());
     let el = EventLoop::new().unwrap();
     el.set_control_flow(ControlFlow::Poll);
+    let weather = args.haze;
     let mut app = App {
         args,
         window: None,
@@ -547,6 +558,7 @@ fn main() {
         grabbed: false,
         grid: 1,
         shadows: std::env::var_os("NO_SHADOWS").is_none(),
+        haze: weather,
         shadow_lists: Default::default(),
         last: Instant::now(),
         title_t: 0.0,

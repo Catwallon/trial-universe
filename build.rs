@@ -3,6 +3,7 @@ use std::process::Command;
 fn main() {
     let out = std::env::var("OUT_DIR").unwrap();
     println!("cargo:rerun-if-changed=shaders/common.glsl");
+    println!("cargo:rerun-if-changed=shaders/frame.glsl");
     println!("cargo:rerun-if-changed=shaders/atmosphere.glsl");
     println!("cargo:rerun-if-changed=shaders/shadow.glsl");
     println!("cargo:rerun-if-changed=shaders/water.glsl");

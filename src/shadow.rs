@@ -21,7 +21,8 @@ pub const TREE_SWEEP: f64 = 60.0;
 /// Longest shadow the relief casts that we care about (~1.7 km of relief, 40° sun).
 pub const TERRAIN_SWEEP: f64 = 3000.0;
 
-/// std140 uniform block read by the fragment shaders (`shaders/shadow.glsl`).
+/// std140 uniform block read by the fragment shaders (`shaders/frame.glsl`): the
+/// shadow cascades, and the haze of the atmosphere.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct ShadowUbo {
@@ -34,6 +35,8 @@ pub struct ShadowUbo {
     pub up: [f32; 4],
     /// x: map size, y: fade start (m), z: shadow range (m), w: enabled.
     pub params: [f32; 4],
+    /// x: aerosol extinction at sea level (1/m), y: its scale height (m).
+    pub haze: [f32; 4],
 }
 
 #[derive(Clone, Copy, Default)]
@@ -120,7 +123,7 @@ impl Cascades {
         v.dot(self.right).abs() <= m && v.dot(self.up).abs() <= m && v.dot(self.fwd) <= m && v.dot(self.fwd) >= -(m + EXTRA)
     }
 
-    pub fn ubo(&self, enabled: bool) -> ShadowUbo {
+    pub fn ubo(&self, enabled: bool, haze: &crate::haze::Haze) -> ShadowUbo {
         let mut u = ShadowUbo::default();
         for i in 0..CASCADES {
             u.light_vp[i] = self.matrix(i).to_cols_array_2d();
@@ -131,6 +134,7 @@ impl Cascades {
         u.right = v4(self.right);
         u.up = v4(self.up);
         u.params = [MAP_SIZE as f32, (self.far * 0.8) as f32, self.far as f32, enabled as u32 as f32];
+        u.haze = haze.ubo();
         u
     }
 }

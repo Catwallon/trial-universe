@@ -11,14 +11,7 @@
 
 layout(set = 0, binding = 10) uniform sampler2DArrayShadow shadowCmp;
 layout(set = 0, binding = 11) uniform sampler2DArray shadowRaw;
-layout(std140, set = 0, binding = 12) uniform ShadowData {
-    mat4 lightVP[4];  // camera-relative position -> light clip (xy in [-1, 1], z in [0, 1])
-    vec4 texelWorld;  // metres per texel, per cascade
-    vec4 depthRange;  // metres per unit of light depth, per cascade
-    vec4 lightRight;  // light-space axes (world)
-    vec4 lightUp;
-    vec4 params;      // x: map size, y: fade start (m), z: shadow range (m), w: enabled
-} sh;
+#include "frame.glsl"
 
 const float SUN_DIAMETER = 0.0093; // radians: penumbra width per metre of occluder distance
 const int BLOCKER_TAPS = 12;

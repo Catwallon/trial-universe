@@ -43,6 +43,7 @@ pub struct CloudPush {
     pub cam_pos: [f32; 4], // xyz planet frame, w time (s)
     pub sun: [f32; 4],     // xyz sun direction, w cloud coverage offset
     pub params: [f32; 4],  // xy viewport, z planet radius, w sea level offset
+    pub haze: [f32; 4],    // x aerosol extinction at sea level (1/m), y its scale height (m)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1843,6 +1844,8 @@ impl Gpu {
             // tessellated) in two indirect draws, trees and rocks (one instanced draw per
             // kind × LOD); then the water, in a second pass that reads copies of all that.
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline_sky);
+            // The sky reads the haze from the frame uniforms.
+            d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[desc], &[]);
             d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::ALL_GRAPHICS, 0, bytes);
             d.cmd_draw(cmd, 3, 1, 0, 0);
             let draw = |pipe, first: u32, count: u32| {

@@ -31,8 +31,9 @@ avec des couleurs unies ; sans les packs d'arbres ou de rochers, sans arbres ou 
 | R / Retour arrière | réinitialiser le coin / tous les coins |
 | G | bordures : voxels / voxels + blocs de 32 et 1024 / aucune · `+` / `-` : seuil LOD · F12 : capture `.ppm` |
 | O | ombres du soleil : oui / non |
+| V | visibilité : normale (30 km) · brumeuse (10 km) · brume (2,5 km) · très claire (80 km) |
 
-Options : `--preset N`, `--pitch DEG` (lever le regard après le preset), `--clouds X` (couverture nuageuse, −1 ciel clair … +1 couvert), `--screenshot fichier.ppm`, `--demo-edits`, `--bench N` (`--still` : caméra immobile). Variables : `NO_VSYNC=1` (mesure sans vsync), `NO_SHADOWS=1` (sans ombres), `TESS_WIRE=1` (fil de fer de la tessellation), `LOD_DEBUG=1`.
+Options : `--preset N`, `--pitch DEG` (lever le regard après le preset), `--clouds X` (couverture nuageuse, −1 ciel clair … +1 couvert), `--haze N` (visibilité, 0 à 3), `--screenshot fichier.ppm`, `--demo-edits`, `--bench N` (`--still` : caméra immobile). Variables : `NO_VSYNC=1` (mesure sans vsync), `NO_SHADOWS=1` (sans ombres), `TESS_WIRE=1` (fil de fer de la tessellation), `LOD_DEBUG=1`.
 
 ## Relief (`terrain.rs`)
 
@@ -235,6 +236,22 @@ vers 30–50 km ; depuis l'orbite, limbe lumineux et ombre de la planète dans l
   étoiles procédurales visibles seulement quand le ciel devant elles est sombre.
 - Terrain et eau : perspective aérienne (voile bleuté au loin), lumière du soleil filtrée
   par l'air au-dessus du point, lumière du ciel qui s'éteint au crépuscule.
+
+**Visibilité réelle (`haze.rs`).** L'air pur seul laisserait voir une crête à 200 km ; sur
+Terre, les aérosols de la couche limite (poussières, sel, gouttelettes) ramènent la visibilité
+à 10–40 km le plus souvent. La composante de Mie de l'atmosphère est donc la brume du jour :
+son extinction au niveau de la mer vient de la visibilité choisie (loi de Koschmieder,
+contraste 2 % : V = 3,912 / β, l'air pur déduit) et elle décroît avec l'altitude (hauteur
+d'échelle 1 à 1,5 km, 250 m pour la brume qui remplit les vallées) : les sommets émergent, le
+relief lointain se fond dans la couleur de l'horizon, plus clair et plus blanc vers le soleil.
+Le ciel, le terrain, l'eau, les arbres et les rochers lisent les mêmes valeurs (bloc uniforme
+par image), V les change en direct.
+
+- **Distance de vue réduite** : une tuile que la brume cache entièrement (transmittance
+  < 0,1 % sur tout trajet vers elle, borne prise à la densité de l'air au point le plus haut
+  du trajet) n'est plus dessinée ; le ciel montre le même voile à sa place. Elle reste une
+  source d'ombre pour le sol visible dans la portée des ombres. Les tuiles entièrement sous
+  la mer ne sont pas concernées (leur surface d'eau peut être plus proche qu'elles).
 
 ## Nuages volumétriques (`clouds.rs`, `shaders/clouds.frag`)
 

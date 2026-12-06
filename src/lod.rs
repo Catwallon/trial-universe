@@ -4,12 +4,14 @@
 //!   down to real voxels.
 //! - Bounds: each tile knows the height range of its relief (measured when it was
 //!   built); children inherit their parent's quadrant range plus the amplitude of the
-//!   octaves the parent could not see. Culling: frustum + horizon, in f64.
+//!   octaves the parent could not see. Culling: frustum + horizon, in f64, and tiles
+//!   the haze hides completely (`haze.rs`).
 //! - A node is refined only once *all* its visible children are resident, so there are
 //!   never holes nor overlaps while tiles stream in.
 //! - Workers mesh directly into a persistently mapped GPU arena of fixed-size slots;
 //!   slots are recycled only once no in-flight frame uses them.
 
+use crate::haze::Haze;
 use crate::mesh::{self, BuildInfo, ROOT_LEVEL, TILE_VERTS, TileKey, Vertex};
 use crate::planet::{self, Edits, FACES, N, RADIUS, VOXEL};
 use crate::shadow::TERRAIN_SWEEP;
@@ -88,6 +90,8 @@ pub struct View {
     pub sun: DVec3,
     /// Shadow range (m): beyond, off-screen tiles are not kept as shadow casters.
     pub shadow_far: f64,
+    /// Haze: tiles it hides completely are not drawn.
+    pub haze: Haze,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -110,6 +114,9 @@ struct Ctx {
     proj_scale: f64,
     sun: DVec3,
     shadow_far: f64,
+    haze: Haze,
+    /// Camera altitude above sea level (m).
+    cam_alt: f64,
 }
 
 /// Why a tile is drawn: on screen, or only as a shadow caster (its shadow is on
@@ -298,6 +305,24 @@ impl Lod {
         vis
     }
 
+    /// Frustum, horizon, then haze: a tile hidden behind opaque air is not drawn on
+    /// screen (the sky shows the same haze there); within the shadow range it is kept
+    /// as a shadow caster for visible ground. Tiles entirely under the sea are left
+    /// alone: their water surface may be nearer than the tile itself.
+    fn visibility(&self, ctx: &Ctx, key: TileKey) -> Vis {
+        let e = &self.tiles[&key];
+        let (c, r) = e.bounds;
+        let vis = Self::visible(ctx, e.bounds);
+        if vis != Vis::Screen || e.h.1 < self.sea_level + WAVE_MARGIN {
+            return vis;
+        }
+        let dist = (c - ctx.pos).length() - r;
+        if !ctx.haze.hides(dist, ctx.cam_alt.max(c.length() + r - RADIUS)) {
+            return vis;
+        }
+        if dist > ctx.shadow_far + TERRAIN_SWEEP { Vis::None } else { Vis::Shadow }
+    }
+
     fn error_px(ctx: &Ctx, key: TileKey, (c, r): (DVec3, f64)) -> f64 {
         let d = ((c - ctx.pos).length() - r).max(1e-4);
         key.step() as f64 * VOXEL * ctx.proj_scale / d
@@ -408,7 +433,7 @@ impl Lod {
 
     fn visit(&mut self, ctx: &Ctx, key: TileKey, out: &mut Vec<(TileKey, Ready, f64, bool, bool)>) {
         let b = self.entry(key).bounds;
-        let vis = Self::visible(ctx, b);
+        let vis = self.visibility(ctx, key);
         if vis == Vis::None {
             return;
         }
@@ -420,7 +445,7 @@ impl Lod {
             let mut all = true;
             for k in key.children() {
                 let kb = self.entry(k).bounds;
-                if Self::visible(ctx, kb) == Vis::None {
+                if self.visibility(ctx, k) == Vis::None {
                     continue;
                 }
                 let kerr = Self::error_px(ctx, k, kb);
@@ -504,6 +529,8 @@ impl Lod {
             proj_scale: v.viewport_h * 0.5 / v.tan_half_fov_y,
             sun: v.sun,
             shadow_far: v.shadow_far,
+            haze: v.haze,
+            cam_alt: cam_dist - RADIUS,
         };
 
         let mut draws = Vec::with_capacity(1024);

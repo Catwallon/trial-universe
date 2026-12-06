@@ -34,11 +34,13 @@ layout(push_constant) uniform PC {
     vec4 camPos; // xyz camera (planet frame, m), w time (s)
     vec4 sun;    // xyz sun direction, w cloud coverage offset
     vec4 params; // xy viewport, z planet radius (sea level), w sea level offset (m)
+    vec4 haze;   // x aerosol extinction at sea level (1/m), y its scale height (m)
 } pc;
 
 layout(location = 0) out vec4 outColor;
 
 #define ATM_R pc.params.z
+#define HAZE pc.haze // no frame uniforms in this pass
 #include "common.glsl"
 #include "atmosphere.glsl"
 
