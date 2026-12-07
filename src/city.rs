@@ -34,7 +34,7 @@ const GAPS: f64 = 0.06;
 pub const MAX_DIST: f64 = 40_000.0;
 pub const MAX_INSTANCES: usize = 65_536;
 /// A level of detail is kept while its voxels cover less than this many pixels.
-const LOD_PX: f64 = 3.0;
+const LOD_PX: f64 = 4.0;
 /// Half-diagonal of the footprint around the axis (m) and how much the foundation may
 /// differ in ground height under it (m: it reaches 30 m down, the podium deck stands
 /// 14 m up).
@@ -51,7 +51,7 @@ pub struct InstGpu {
     /// Model x and y axes in the world (z = x × y is the local vertical).
     pub ax: [f32; 4],
     pub ay: [f32; 4],
-    /// xyz: model origin (m), w: finest voxel (m).
+    /// Vertex position decoding: xyz origin (m), w scale (m per unit).
     pub meta: [f32; 4],
 }
 
@@ -204,7 +204,7 @@ impl City {
             done,
             workers,
             in_flight: 0,
-            meta: [m.origin[0] as f32, m.origin[1] as f32, m.origin[2] as f32, m.voxel as f32],
+            meta: [m.pos_origin[0] as f32, m.pos_origin[1] as f32, m.pos_origin[2] as f32, m.pos_scale as f32],
             voxel: m.voxel,
             bound_z: m.bound_z,
             bound_r: m.bound_r,

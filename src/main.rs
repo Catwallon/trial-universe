@@ -27,7 +27,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
-const NUDGE: i32 = 16; // corner move per key press, in units of Q (127 = 0.25 voxel)
+const NUDGE: i32 = 16; // corner move per key press, in units of Q (127 = 1 voxel)
 
 struct Args {
     preset: u32,
@@ -200,7 +200,7 @@ impl App {
     }
 
     /// Demo: deform a 13×13 patch of corners under the crosshair (bump + twist), each
-    /// corner pushed to its 0.25-voxel limit at most.
+    /// corner pushed to its 1-voxel limit at most.
     fn demo_edits(&mut self) {
         let Some(t) = &self.target else { return };
         let Some(lod) = self.lods.get_mut(t.planet) else { return };
@@ -490,7 +490,7 @@ impl ApplicationHandler for App {
         println!("GPU: {}", gpu.gpu_name);
         // The first voxel structure, instanced over the land of the home planet.
         let t = Instant::now();
-        let tower = structure::build_meshes(&structure::sci_fi_tower());
+        let tower = structure::sci_fi_tower();
         println!(
             "tower: {} triangles per level {:?} ({:.0} ms)",
             tower.idx.len() / 3,

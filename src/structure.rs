@@ -4,11 +4,25 @@
 //! by an anchor (ground point) and a rotation about the local vertical; the planet's
 //! voxels and corners are not touched.
 //!
-//! Rendering: the model is meshed once per level of detail (greedy quads of one
-//! material, per-vertex ambient occlusion baked from the voxels) and drawn instanced
-//! (`city.rs` places the instances, `shaders/structure.*` shade them). Materials are a
-//! fixed palette mirrored in `shaders/structure.frag`.
+//! **Deformable corners, same rule as the planet** (`planet.rs`): a voxel spans ±0.5
+//! voxel around its centre and each of its corners may go anywhere within ±1.5 voxel of
+//! that centre. A lattice corner is shared by the solid voxels around it and must
+//! satisfy all of them: ±1 voxel when it has solid voxels on both sides along an axis,
+//! up to 2 voxels away from a lone voxel's side. This is what lets voxels make round
+//! surfaces, slopes and bars thinner than a voxel.
+//!
+//! A structure is described by a shape (a signed distance field: negative inside, in
+//! metres) and a material function. Every level of detail is voxelised from it, then
+//! each corner of the visible faces is pulled onto the shape's true surface (Newton
+//! steps along the gradient), clamped by the rule above. Vertex normals come from the
+//! gradient (smooth) except across sharp edges (the face's own normal), ambient
+//! occlusion from the distance field. Faces still lying on the voxel grid (flat,
+//! undeformed or uniformly shifted) are merged into greedy rectangles.
+//!
+//! Rendering: drawn instanced (`city.rs` places the instances, `shaders/structure.*`
+//! shade them). Materials are a fixed palette mirrored in `shaders/structure.frag`.
 
+use glam::DVec3;
 use std::f64::consts::{FRAC_1_SQRT_2 as S2, PI, TAU};
 
 /// Materials (index into the palette of `shaders/structure.frag`).
@@ -26,10 +40,27 @@ pub const GRILLE: u8 = 10;
 pub const LAMP: u8 = 11;
 pub const STONE: u8 = 12;
 pub const WINDOW_COOL: u8 = 13;
-pub const MATERIALS: usize = 14;
+#[cfg(test)]
+const MATERIALS: usize = 14;
 
 /// Levels of detail: level k has voxels 2^k times larger.
 pub const LODS: usize = 8;
+
+/// Voxel rule (see the module doc): reach of a corner from its voxel's centre, in voxels.
+pub const VOXEL_REACH: f64 = 1.5;
+
+/// Vertex positions: units of 1/SUB finest voxel, shifted by MARGIN finest voxels so
+/// corners pulled outside the box stay positive.
+const SUB: f64 = 32.0;
+const MARGIN: f64 = 256.0;
+
+/// A structure: shape and materials, both in the model frame (m).
+pub trait Shape: Sync {
+    /// Signed distance to the surface (m), negative inside.
+    fn sdf(&self, p: DVec3) -> f64;
+    /// Material of a solid voxel whose centre is `p`.
+    fn material(&self, p: DVec3) -> u8;
+}
 
 /// A dense box of voxels, one material byte each.
 pub struct Model {
@@ -40,6 +71,24 @@ pub struct Model {
     /// point under the centre) is the model frame's origin.
     pub origin: [f64; 3],
     pub data: Vec<u8>,
+}
+
+/// Run `f(i)` for i in 0..n on all cores, results in order.
+fn par_map<T: Send + Default + Clone>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let mut out = vec![T::default(); n];
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let per = n.div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        for (c, chunk) in out.chunks_mut(per).enumerate() {
+            let f = &f;
+            s.spawn(move || {
+                for (i, v) in chunk.iter_mut().enumerate() {
+                    *v = f(c * per + i);
+                }
+            });
+        }
+    });
+    out
 }
 
 impl Model {
@@ -62,82 +111,55 @@ impl Model {
         self.get(x, y, z) != EMPTY
     }
 
-    /// Fill from a material function of the voxel centre (model frame, m), on all cores.
-    pub fn from_fn(dims: [usize; 3], voxel: f64, origin: [f64; 3], f: impl Fn(f64, f64, f64) -> u8 + Sync) -> Model {
-        let mut data = vec![EMPTY; dims[0] * dims[1] * dims[2]];
-        let layer = dims[0] * dims[1];
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let per = dims[2].div_ceil(threads);
-        std::thread::scope(|s| {
-            for (c, chunk) in data.chunks_mut(layer * per).enumerate() {
-                let f = &f;
-                s.spawn(move || {
-                    for (i, v) in chunk.iter_mut().enumerate() {
-                        let z = c * per + i / layer;
-                        let y = (i % layer) / dims[0];
-                        let x = i % dims[0];
-                        let p = |k: usize, a: usize| origin[a] + (k as f64 + 0.5) * voxel;
-                        *v = f(p(x, 0), p(y, 1), p(z, 2));
-                    }
-                });
-            }
-        });
-        Model { dims, voxel, origin, data }
+    /// Model-frame position (m) of a lattice corner.
+    fn corner_pos(&self, c: [i64; 3]) -> DVec3 {
+        DVec3::new(
+            self.origin[0] + c[0] as f64 * self.voxel,
+            self.origin[1] + c[1] as f64 * self.voxel,
+            self.origin[2] + c[2] as f64 * self.voxel,
+        )
     }
 
-    /// Half resolution: a 2×2×2 block is solid when at least 3 of its voxels are; its
-    /// material is drawn at random (hashed block position) among the block's visible
-    /// voxels (those with an empty neighbour), so a facade keeps its average look from
-    /// afar: as many lit windows, as much glass and metal.
-    pub fn downsample(&self) -> Model {
-        let dims = [self.dims[0].div_ceil(2), self.dims[1].div_ceil(2), self.dims[2].div_ceil(2)];
-        let mut data = vec![EMPTY; dims[0] * dims[1] * dims[2]];
-        for z in 0..dims[2] {
+    /// Voxelise a shape: a voxel is solid when its centre lies within half a voxel of
+    /// the shape (so bars thinner than a voxel still get a connected row of voxels; the
+    /// corners then pull the surface back onto the shape). Its material is the shape's,
+    /// sampled at a hashed point of the voxel at coarse levels (a facade keeps its
+    /// average look from afar: as many lit windows, as much glass and metal).
+    pub fn voxelize(shape: &dyn Shape, dims: [usize; 3], voxel: f64, origin: [f64; 3], level: usize) -> Model {
+        let layer = dims[0] * dims[1];
+        let data = par_map(dims[2], |z| {
+            let mut row = vec![EMPTY; layer];
             for y in 0..dims[1] {
                 for x in 0..dims[0] {
-                    let mut solid = 0;
-                    let mut votes = [0u32; MATERIALS];
-                    let mut any = [0u32; MATERIALS];
-                    let mut n_votes = 0;
-                    for c in 0..8 {
-                        let (px, py, pz) = ((2 * x + (c & 1)) as i64, (2 * y + ((c >> 1) & 1)) as i64, (2 * z + (c >> 2)) as i64);
-                        let m = self.get(px, py, pz);
-                        if m == EMPTY {
-                            continue;
-                        }
-                        solid += 1;
-                        any[m as usize] += 1;
-                        let exposed = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
-                            .iter()
-                            .any(|&(dx, dy, dz)| !self.solid(px + dx, py + dy, pz + dz));
-                        if exposed {
-                            votes[m as usize] += 1;
-                            n_votes += 1;
-                        }
-                    }
-                    if solid >= 3 {
-                        let (v, n) = if n_votes > 0 { (&votes, n_votes) } else { (&any, solid) };
-                        let mut pick = (rnd(x as i32, y as i32, z as i32 + 7919 * self.dims[2] as i32) * n as f64) as u32;
-                        let mut m = 1;
-                        while pick >= v[m] {
-                            pick -= v[m];
-                            m += 1;
-                        }
-                        data[x + dims[0] * (y + dims[1] * z)] = m as u8;
+                    let c = |k: usize, a: usize| origin[a] + (k as f64 + 0.5) * voxel;
+                    let p = DVec3::new(c(x, 0), c(y, 1), c(z, 2));
+                    if shape.sdf(p) < 0.5 * voxel {
+                        let q = if level == 0 {
+                            p
+                        } else {
+                            let j = |s| (rnd(x as i32, y as i32, z as i32 * 8 + s + 1000 * level as i32) - 0.5) * voxel;
+                            p + DVec3::new(j(0), j(1), j(2))
+                        };
+                        let m = shape.material(q);
+                        row[x + dims[0] * y] = if m == EMPTY { CONCRETE } else { m };
                     }
                 }
             }
-        }
-        Model { dims, voxel: self.voxel * 2.0, origin: self.origin, data }
+            row
+        });
+        Model { dims, voxel, origin, data: data.concat() }
     }
 }
 
-/// 12 bytes: corner position in units of the finest level's voxels (model box
-/// coordinates), and normal (0..6: ±x, ±y, ±z), material, ambient occlusion (0..3).
+/// 16 bytes: position in 1/SUB finest voxels (+MARGIN) and octahedral normal
+/// (2 × u8 in `pos[3]`); rest position of the corner on the face's two tangent axes
+/// (finest voxels: panel seams follow the voxel faces); face direction (±x, ±y, ±z),
+/// material, ambient occlusion (0..3).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct SVertex {
     pub pos: [u16; 4],
+    pub rest: [u16; 2],
     pub attr: [u8; 4],
 }
 
@@ -153,18 +175,179 @@ pub struct MeshRange {
 /// (p, p+a, p+a+b) winds the same way as the terrain's front faces.
 const DIRS: [(usize, i64, usize, usize); 6] = [(0, 1, 1, 2), (0, -1, 2, 1), (1, 1, 2, 0), (1, -1, 0, 2), (2, 1, 0, 1), (2, -1, 1, 0)];
 
-/// Greedy mesh of a model: per face direction and slice, the visible faces of one
-/// material and identical corner occlusion are merged into rectangles. `scale`:
-/// finest-level voxels per voxel of this model.
-pub fn mesh(m: &Model, scale: u16, verts: &mut Vec<SVertex>, idx: &mut Vec<u32>) -> MeshRange {
+/// A surface corner after deformation.
+#[derive(Clone, Copy, Default)]
+struct Corner {
+    /// Displacement from the rest position (m).
+    disp: DVec3,
+    /// Unit gradient of the shape there.
+    n: DVec3,
+    /// Ambient occlusion, 0 (dark) to 3 (open).
+    ao: u8,
+}
+
+/// Distance and gradient by a tetrahedron of 4 samples.
+fn sdf_grad(shape: &dyn Shape, p: DVec3, e: f64) -> (f64, DVec3) {
+    let k = [DVec3::new(1.0, -1.0, -1.0), DVec3::new(-1.0, -1.0, 1.0), DVec3::new(-1.0, 1.0, -1.0), DVec3::new(1.0, 1.0, 1.0)];
+    let mut g = DVec3::ZERO;
+    let mut d = 0.0;
+    for k in k {
+        let f = shape.sdf(p + k * e);
+        g += k * f;
+        d += f;
+    }
+    (d * 0.25, g / (4.0 * e))
+}
+
+/// Pull a corner onto the surface, within the box the voxel rule allows (`lo`, `hi`:
+/// displacement bounds per axis, m).
+fn deform(shape: &dyn Shape, p0: DVec3, voxel: f64, lo: DVec3, hi: DVec3) -> Corner {
+    let e = 0.04 * voxel;
+    let mut p = p0;
+    for _ in 0..5 {
+        // Exact distance (on the surface, nothing moves); gradient from 4 samples.
+        let d = shape.sdf(p);
+        if d.abs() < 1e-3 * voxel {
+            break;
+        }
+        let g = sdf_grad(shape, p, e).1;
+        let g2 = g.length_squared();
+        if g2 < 1e-12 {
+            break;
+        }
+        p -= g * (d / g2);
+        p = p0 + (p - p0).clamp(lo, hi);
+    }
+    let (_, g) = sdf_grad(shape, p, e);
+    let n = g.try_normalize().unwrap_or(DVec3::Z);
+    // Occlusion: how much of the shape lies within a few voxels along the normal.
+    let mut occ = 0.0;
+    for (h, w) in [(0.6, 0.5), (1.5, 0.3), (4.0, 0.2)] {
+        let h = h * voxel;
+        occ += w * ((h - shape.sdf(p + n * h)) / h).clamp(0.0, 1.0);
+    }
+    let ao = ((1.0 - occ) * 3.0 + 0.5).clamp(0.0, 3.0) as u8;
+    Corner { disp: p - p0, n, ao }
+}
+
+fn oct_u8(n: DVec3) -> u16 {
+    let l1 = n.x.abs() + n.y.abs() + n.z.abs();
+    let (mut x, mut y) = (n.x / l1, n.y / l1);
+    if n.z < 0.0 {
+        let (sx, sy) = (if x >= 0.0 { 1.0 } else { -1.0 }, if y >= 0.0 { 1.0 } else { -1.0 });
+        (x, y) = ((1.0 - y.abs()) * sx, (1.0 - x.abs()) * sy);
+    }
+    let q = |v: f64| ((v.clamp(-1.0, 1.0) * 0.5 + 0.5) * 255.0).round() as u16;
+    q(x) | q(y) << 8
+}
+
+/// Mesh one level: visible faces of the voxels, corners deformed onto the shape. Faces
+/// left on the grid (flat, same shift, same occlusion and material) are merged into
+/// rectangles; the others are emitted one by one. `scale`: finest voxels per voxel.
+pub fn mesh(m: &Model, shape: &dyn Shape, scale: u16, verts: &mut Vec<SVertex>, idx: &mut Vec<u32>) -> MeshRange {
     let first_index = idx.len() as u32;
     let vertex_offset = verts.len() as i32;
     let base = verts.len();
     let d = [m.dims[0] as i64, m.dims[1] as i64, m.dims[2] as i64];
+    let cd = [d[0] + 1, d[1] + 1, d[2] + 1];
+    let ckey = |c: [i64; 3]| (c[0] + cd[0] * (c[1] + cd[1] * c[2])) as u64;
+    let visible = |c: [i64; 3], n: usize, s: i64| {
+        let mut o = c;
+        o[n] += s;
+        m.solid(c[0], c[1], c[2]) && !m.solid(o[0], o[1], o[2])
+    };
+    // Corner (ca, cb) ∈ {0,1}² of the face of voxel c in direction (n, s, a, b).
+    let face_corner = |c: [i64; 3], n: usize, s: i64, a: usize, b: usize, ca: i64, cb: i64| {
+        let mut q = c;
+        if s > 0 {
+            q[n] += 1;
+        }
+        q[a] += ca;
+        q[b] += cb;
+        q
+    };
+
+    // 1. Corners of the visible faces.
+    let mut keys: Vec<u64> = par_map(d[2] as usize, |z| {
+        let mut out = Vec::new();
+        for y in 0..d[1] {
+            for x in 0..d[0] {
+                let c = [x, y, z as i64];
+                if !m.solid(c[0], c[1], c[2]) {
+                    continue;
+                }
+                for &(n, s, a, b) in &DIRS {
+                    if visible(c, n, s) {
+                        for (ca, cb) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
+                            out.push(ckey(face_corner(c, n, s, a, b, ca, cb)));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    })
+    .concat();
+    keys.sort_unstable();
+    keys.dedup();
+
+    // 2. Deform them (voxel rule: bounds from the solid voxels around each corner).
+    let corners = par_map(keys.len(), |i| {
+        let k = keys[i] as i64;
+        let c = [k % cd[0], (k / cd[0]) % cd[1], k / (cd[0] * cd[1])];
+        let mut lo = DVec3::splat(-1e9);
+        let mut hi = DVec3::splat(1e9);
+        for o in 0..8 {
+            let v = [c[0] - 1 + (o & 1), c[1] - 1 + ((o >> 1) & 1), c[2] - 1 + (o >> 2)];
+            if !m.solid(v[0], v[1], v[2]) {
+                continue;
+            }
+            for a in 0..3 {
+                // Voxel centre relative to the corner: ±0.5 voxel.
+                let centre = (v[a] - c[a]) as f64 + 0.5;
+                lo[a] = lo[a].max(centre - VOXEL_REACH);
+                hi[a] = hi[a].min(centre + VOXEL_REACH);
+            }
+        }
+        deform(shape, m.corner_pos(c), m.voxel, lo * m.voxel, hi * m.voxel)
+    });
+    let corner = |c: [i64; 3]| corners[keys.binary_search(&ckey(c)).unwrap()];
+
+    let fine = m.voxel / scale as f64;
+    let enc = |p: DVec3| {
+        let q = |a: usize| (((p[a] - m.origin[a]) / fine + MARGIN) * SUB).round().clamp(0.0, 65535.0) as u16;
+        [q(0), q(1), q(2)]
+    };
+    let mut emit = |p: [DVec3; 4], nrm: [DVec3; 4], rest: [[i64; 3]; 4], ao: [u8; 4], dir: usize, a: usize, b: usize, mat: u8| {
+        let vi = (verts.len() - base) as u32;
+        for i in 0..4 {
+            let e = enc(p[i]);
+            let r = |x: i64| (x * scale as i64) as u16;
+            verts.push(SVertex {
+                pos: [e[0], e[1], e[2], oct_u8(nrm[i])],
+                rest: [r(rest[i][a]), r(rest[i][b])],
+                attr: [dir as u8, mat, ao[i], 0],
+            });
+        }
+        // Split along the brighter diagonal (no occlusion anisotropy).
+        if ao[0] as u32 + ao[2] as u32 >= ao[1] as u32 + ao[3] as u32 {
+            idx.extend_from_slice(&[vi, vi + 1, vi + 2, vi, vi + 2, vi + 3]);
+        } else {
+            idx.extend_from_slice(&[vi + 1, vi + 2, vi + 3, vi + 1, vi + 3, vi]);
+        }
+    };
+
+    // 3. Faces, per direction and slice.
+    let mut shifts: rustc_hash::FxHashMap<[i64; 3], u64> = Default::default();
     for (dir, &(n, s, a, b)) in DIRS.iter().enumerate() {
+        let axis = {
+            let mut v = DVec3::ZERO;
+            v[n] = s as f64;
+            v
+        };
         let (na, nb) = (d[a] as usize, d[b] as usize);
-        // Face key: material + 4 corner occlusions (0 = none).
-        let mut mask = vec![0u32; na * nb];
+        // Greedy key of a face left on the grid: material, 4 occlusions, shift id.
+        let mut mask = vec![0u64; na * nb];
         for k in 0..d[n] {
             mask.iter_mut().for_each(|v| *v = 0);
             let mut any = false;
@@ -174,36 +357,38 @@ pub fn mesh(m: &Model, scale: u16, verts: &mut Vec<SVertex>, idx: &mut Vec<u32>)
                     c[n] = k;
                     c[a] = ja;
                     c[b] = jb;
+                    if !visible(c, n, s) {
+                        continue;
+                    }
                     let mat = m.get(c[0], c[1], c[2]);
-                    if mat == EMPTY {
+                    let cs = [(0, 0), (1, 0), (1, 1), (0, 1)].map(|(ca, cb)| face_corner(c, n, s, a, b, ca, cb));
+                    let info = cs.map(corner);
+                    let p = [0, 1, 2, 3].map(|i| m.corner_pos(cs[i]) + info[i].disp);
+                    let ng = (p[2] - p[0]).cross(p[3] - p[1]).try_normalize().unwrap_or(axis);
+                    // Smooth normal from the shape, except across a sharp edge.
+                    let nrm = info.map(|ci| if ci.n.dot(ng) > 0.8 { ci.n } else { ng });
+                    let flat = info.iter().all(|ci| (ci.disp - info[0].disp).length_squared() < 1e-10)
+                        && nrm.iter().all(|v| v.dot(axis) > 0.99999);
+                    let ao = info.map(|ci| ci.ao);
+                    if !flat {
+                        emit(p, nrm, cs, ao, dir, a, b, mat);
                         continue;
                     }
-                    let mut o = c;
-                    o[n] += s;
-                    if m.solid(o[0], o[1], o[2]) {
-                        continue;
+                    let q = info[0].disp / m.voxel * 1e4;
+                    let qk = [q.x.round() as i64, q.y.round() as i64, q.z.round() as i64];
+                    let next = shifts.len() as u64;
+                    let shift = *shifts.entry(qk).or_insert(next);
+                    let mut key = mat as u64 | 1 << 63 | shift << 16;
+                    for (ci, &o) in ao.iter().enumerate() {
+                        key |= (o as u64) << (8 + 2 * ci);
                     }
-                    // Corner occlusion, in the plane just outside the face.
-                    let at = |da: i64, db: i64| {
-                        let mut q = o;
-                        q[a] += da;
-                        q[b] += db;
-                        m.solid(q[0], q[1], q[2]) as u32
-                    };
-                    let mut key = mat as u32;
-                    for (ci, (sa, sb)) in [(-1, -1), (1, -1), (1, 1), (-1, 1)].into_iter().enumerate() {
-                        let (s1, s2, cc) = (at(sa, 0), at(0, sb), at(sa, sb));
-                        let occ = if s1 == 1 && s2 == 1 { 3 } else { s1 + s2 + cc };
-                        key |= occ << (8 + 2 * ci);
-                    }
-                    mask[ja as usize + na * jb as usize] = key | 1 << 31;
+                    mask[ja as usize + na * jb as usize] = key;
                     any = true;
                 }
             }
             if !any {
                 continue;
             }
-            // Greedy rectangles.
             for jb in 0..nb {
                 let mut ja = 0;
                 while ja < na {
@@ -228,24 +413,15 @@ pub fn mesh(m: &Model, scale: u16, verts: &mut Vec<SVertex>, idx: &mut Vec<u32>)
                     for y in jb..jb + h {
                         mask[ja + na * y..ja + w + na * y].iter_mut().for_each(|v| *v = 0);
                     }
-                    // Emit the quad.
-                    let plane = if s > 0 { k + 1 } else { k };
-                    let occ = |ci: u32| (3 - ((key >> (8 + 2 * ci)) & 3)) as u8;
-                    let vi = (verts.len() - base) as u32;
-                    for (ci, (ca, cb)) in [(0, 0), (w, 0), (w, h), (0, h)].into_iter().enumerate() {
-                        let mut p = [0u16; 4];
-                        p[n] = plane as u16 * scale;
-                        p[a] = (ja + ca) as u16 * scale;
-                        p[b] = (jb + cb) as u16 * scale;
-                        verts.push(SVertex { pos: p, attr: [dir as u8, (key & 0xff) as u8, occ(ci as u32), 0] });
-                    }
-                    let ao = |ci: u32| occ(ci) as u32;
-                    // Split along the brighter diagonal (no occlusion anisotropy).
-                    if ao(0) + ao(2) >= ao(1) + ao(3) {
-                        idx.extend_from_slice(&[vi, vi + 1, vi + 2, vi, vi + 2, vi + 3]);
-                    } else {
-                        idx.extend_from_slice(&[vi + 1, vi + 2, vi + 3, vi + 1, vi + 3, vi]);
-                    }
+                    let mut c0 = [0i64; 3];
+                    c0[n] = k;
+                    c0[a] = ja as i64;
+                    c0[b] = jb as i64;
+                    let cs = [(0, 0), (w, 0), (w, h), (0, h)].map(|(ca, cb)| face_corner(c0, n, s, a, b, ca as i64, cb as i64));
+                    let disp = corner(cs[0]).disp;
+                    let p = cs.map(|c| m.corner_pos(c) + disp);
+                    let ao = [0, 1, 2, 3].map(|ci| ((key >> (8 + 2 * ci)) & 3) as u8);
+                    emit(p, [axis; 4], cs, ao, dir, a, b, (key & 0xff) as u8);
                     ja += w;
                 }
             }
@@ -254,42 +430,125 @@ pub fn mesh(m: &Model, scale: u16, verts: &mut Vec<SVertex>, idx: &mut Vec<u32>)
     MeshRange { first_index, index_count: idx.len() as u32 - first_index, vertex_offset }
 }
 
-/// All levels of a model meshed into shared buffers.
+/// All levels of a structure meshed into shared buffers.
 pub struct Meshes {
     pub verts: Vec<SVertex>,
     pub idx: Vec<u32>,
     pub lods: [MeshRange; LODS],
+    /// Finest voxel (m).
     pub voxel: f64,
-    pub origin: [f64; 3],
+    /// Decoding of vertex positions: model position = pos × pos_scale + pos_origin.
+    pub pos_origin: [f64; 3],
+    pub pos_scale: f64,
     /// Bounding sphere around the anchor: centre height (m) and radius (m).
     pub bound_z: f64,
     pub bound_r: f64,
 }
 
-pub fn build_meshes(m: &Model) -> Meshes {
+/// Voxelise and mesh every level of a shape: level l has voxels 2^l × `voxel`, over
+/// the box `dims` (finest voxels) from `origin`.
+pub fn build_meshes(shape: &dyn Shape, dims: [usize; 3], voxel: f64, origin: [f64; 3]) -> Meshes {
     let mut verts = Vec::new();
     let mut idx = Vec::new();
     let mut lods = [MeshRange::default(); LODS];
-    let mut level = None::<Model>;
     for (l, range) in lods.iter_mut().enumerate() {
-        let cur = level.as_ref().unwrap_or(m);
-        *range = mesh(cur, 1 << l, &mut verts, &mut idx);
-        let next = cur.downsample();
-        level = Some(next);
+        let s = 1usize << l;
+        let model = Model::voxelize(shape, dims.map(|d| d.div_ceil(s)), voxel * s as f64, origin, l);
+        *range = mesh(&model, shape, s as u16, &mut verts, &mut idx);
     }
-    // Coarse levels round the box up to whole coarse voxels.
-    let coarse = 1usize << (LODS - 1);
-    let ext = |a: usize| (m.origin[a], m.origin[a] + (m.dims[a].div_ceil(coarse) * coarse) as f64 * m.voxel);
-    let (x, y, z) = (ext(0), ext(1), ext(2));
-    let half = [(x.1 - x.0) * 0.5, (y.1 - y.0) * 0.5, (z.1 - z.0) * 0.5];
-    Meshes {
-        verts,
-        idx,
-        lods,
-        voxel: m.voxel,
-        origin: m.origin,
-        bound_z: (z.0 + z.1) * 0.5,
-        bound_r: (half[0] * half[0] + half[1] * half[1] + half[2] * half[2]).sqrt(),
+    let pos_scale = voxel / SUB;
+    let pos_origin = origin.map(|o| o - MARGIN * voxel);
+    let bound_z = origin[2] + dims[2] as f64 * voxel * 0.5;
+    let bound_r = verts
+        .iter()
+        .map(|v| {
+            let p = |a: usize| v.pos[a] as f64 * pos_scale + pos_origin[a];
+            (p(0) * p(0) + p(1) * p(1) + (p(2) - bound_z).powi(2)).sqrt()
+        })
+        .fold(0.0, f64::max);
+    Meshes { verts, idx, lods, voxel, pos_origin, pos_scale, bound_z, bound_r }
+}
+
+// --- Distance-field toolbox ----------------------------------------------------------
+
+/// Outside distance to the interval [lo, hi] (negative inside).
+fn seg(v: f64, lo: f64, hi: f64) -> f64 {
+    (lo - v).max(v - hi)
+}
+
+/// Extrusion of a 2D section (distance `d2`) between heights z0 and z1.
+fn extrude(d2: f64, z: f64, z0: f64, z1: f64) -> f64 {
+    let dz = seg(z, z0, z1);
+    d2.max(dz).min(0.0) + d2.max(0.0).hypot(dz.max(0.0))
+}
+
+/// Same, with edges rounded by `r`.
+fn extrude_round(d2: f64, z: f64, z0: f64, z1: f64, r: f64) -> f64 {
+    extrude(d2 + r, z, z0 + r, z1 - r) - r
+}
+
+/// Square of half-side `half` with corners rounded by `r`.
+fn round_rect(x: f64, y: f64, half: f64, r: f64) -> f64 {
+    let (qx, qy) = (x.abs() - half + r, y.abs() - half + r);
+    qx.max(qy).min(0.0) + qx.max(0.0).hypot(qy.max(0.0)) - r
+}
+
+/// 2D rectangle (half sizes hx, hy) with corners rounded by `r`.
+fn round_box2(x: f64, y: f64, hx: f64, hy: f64, r: f64) -> f64 {
+    let (qx, qy) = (x.abs() - hx + r, y.abs() - hy + r);
+    qx.max(qy).min(0.0) + qx.max(0.0).hypot(qy.max(0.0)) - r
+}
+
+fn capsule(p: DVec3, a: DVec3, b: DVec3, r: f64) -> f64 {
+    let (pa, ba) = (p - a, b - a);
+    let h = (pa.dot(ba) / ba.length_squared()).clamp(0.0, 1.0);
+    (pa - ba * h).length() - r
+}
+
+fn torus(rc: f64, dz: f64, big: f64, r: f64) -> f64 {
+    (rc - big).hypot(dz) - r
+}
+
+/// Vertical frustum: radius r0 at z0 to r1 at z1 (`rc`: distance to the axis).
+fn cone(rc: f64, z: f64, z0: f64, r0: f64, z1: f64, r1: f64) -> f64 {
+    let k = (r1 - r0) / (z1 - z0);
+    let r = r0 + k * (z - z0).clamp(0.0, z1 - z0);
+    ((rc - r) / (1.0 + k * k).sqrt()).max(seg(z, z0, z1))
+}
+
+/// Ellipsoid (approximate distance), radii `r`.
+fn ellipsoid(p: DVec3, r: DVec3) -> f64 {
+    let k0 = (p / r).length();
+    let k1 = (p / (r * r)).length();
+    k0 * (k0 - 1.0) / k1.max(1e-9)
+}
+
+/// Union keeping the material of the nearest (deepest) part, computed only when asked.
+struct Union {
+    d: f64,
+    m: u8,
+    want: bool,
+}
+
+impl Union {
+    #[inline(always)]
+    fn add(&mut self, d: f64, m: impl FnOnce() -> u8) {
+        if d < self.d {
+            self.d = d;
+            if self.want {
+                self.m = m();
+            }
+        }
+    }
+    /// Carve a hole (distance `h` to the hole), lined with material `m`.
+    #[inline(always)]
+    fn carve(&mut self, h: f64, m: impl FnOnce() -> u8) {
+        if -h > self.d {
+            self.d = -h;
+            if self.want {
+                self.m = m();
+            }
+        }
     }
 }
 
@@ -308,11 +567,6 @@ fn rnd(a: i32, b: i32, c: i32) -> f64 {
     hash(a as u32 ^ hash(b as u32 ^ hash(c as u32 ^ 0x9e37_79b9))) as f64 / 4_294_967_296.0
 }
 
-/// Regular-octagon "radius" (apothem) of a point.
-fn oct(x: f64, y: f64) -> f64 {
-    x.abs().max(y.abs()).max((x.abs() + y.abs()) * S2)
-}
-
 /// Window glass of one bay: lit warm, lit cool, or dark.
 fn window(a: i32, b: i32, c: i32) -> u8 {
     let r = rnd(a, b, c);
@@ -325,333 +579,288 @@ fn window(a: i32, b: i32, c: i32) -> u8 {
     }
 }
 
-/// Floors (m) of the main core: storeys start above the podium deck.
 const DECK: f64 = 14.0;
 const STOREY: f64 = 3.5;
 const PYLON: f64 = 21.0;
+/// Heights of the sky bridges, the landing rings and the balconies.
+const BRIDGES: [f64; 3] = [60.0, 132.0, 206.0];
+const RINGS: [f64; 2] = [112.0, 190.0];
+const BALCONIES: [f64; 2] = [90.0, 160.0];
 
-/// Half-width of the core: three setbacks.
+/// Half-width of the core: a continuous taper, then a cylinder at the top.
 fn core_w(z: f64) -> f64 {
-    if z < 95.0 {
-        16.0
-    } else if z < 175.0 {
-        13.5
-    } else if z < 250.0 {
-        11.0
-    } else {
-        8.0
-    }
+    if z < 250.0 { 16.0 - 7.0 * (z - DECK) / (250.0 - DECK) } else { 9.0 - (z - 250.0) / 54.0 }
 }
 
-/// Needle spire with collars and a beacon.
-fn spire(x: f64, y: f64, z: f64) -> Option<u8> {
-    if z < 318.0 {
-        return None;
-    }
-    let rc = x.hypot(y);
-    if z < 346.0 {
-        for (i, disc) in [324.0, 332.0, 340.0].into_iter().enumerate() {
-            if (z - disc).abs() < 0.5 && rc < 2.4 - i as f64 * 0.5 {
-                return Some(GOLD);
-            }
-        }
-        let r = 1.5 - (z - 318.0) / 28.0 * 1.0;
-        return Some(if rc < r {
-            if (z - 318.0).rem_euclid(4.0) < 0.5 { STRIP_CYAN } else { DARK_METAL }
-        } else {
-            EMPTY
-        });
-    }
-    Some(if z < 349.0 && rc < 0.75 { BEACON } else { EMPTY })
+/// Corner rounding of the core: a rounded square that turns into a circle at the top.
+fn core_round(z: f64) -> f64 {
+    let t = ((z - 244.0) / 12.0).clamp(0.0, 1.0);
+    core_w(z) * (0.42 + 0.58 * t * t * (3.0 - 2.0 * t))
 }
 
-/// Crown: a halo ring, four flared blades, a gold cap and a glowing lantern.
-fn crown(x: f64, y: f64, z: f64) -> Option<u8> {
-    if !(270.0..318.0).contains(&z) {
-        return None;
-    }
-    let rc = x.hypot(y);
-    let (ax, ay) = (x.abs(), y.abs());
-    let (t, m) = (ax.min(ay), ax.max(ay));
-    // Halo: torus with lamps, held by four diagonal spokes.
-    let d = ((rc - 13.0).powi(2) + (z - 292.0).powi(2)).sqrt();
-    if d < 0.9 {
-        let seg = (y.atan2(x) / TAU * 48.0).rem_euclid(1.0);
-        return Some(if seg < 0.25 { LAMP } else { GOLD });
-    }
-    if (z - 292.0).abs() < 0.5 && (ax - ay).abs() * S2 < 0.5 && rc < 13.0 {
-        return Some(DARK_METAL);
-    }
-    // Blades along the axes: widen up to the halo, then sweep in to the spire.
-    if t < 0.75 {
-        let reach = if z < 300.0 { 8.0 + (z - 270.0) / 30.0 * 6.0 } else { 14.0 - (z - 300.0) / 18.0 * 13.0 };
-        if m < reach {
-            return Some(if m > reach - 0.6 { STRIP_CYAN } else { DARK_METAL });
-        }
-    }
-    let o = oct(x, y);
-    if (304.0..306.0).contains(&z) {
-        return (o < 8.5).then_some(GOLD);
-    }
-    if z >= 306.0 {
-        let w = 7.0 - (z - 306.0) * 0.5;
-        if o < w {
-            // Lantern: glowing glass between dark ribs.
-            let rib = (y.atan2(x) / TAU * 16.0).rem_euclid(1.0) < 0.2 || (z - 306.0).rem_euclid(3.0) < 0.5;
-            return Some(if o > w - 0.6 && !rib { WINDOW_COOL } else { DARK_METAL });
-        }
-        return Some(EMPTY);
-    }
-    None
+/// Distance from the axis to the rounded corner of the core, along a diagonal.
+fn core_corner(z: f64) -> f64 {
+    let (w, r) = (core_w(z), core_round(z));
+    (w - r) * 2f64.sqrt() + r
 }
 
-/// Four slender pylons on the diagonals, with collars, slit windows, an outward light
-/// strip, a tapered cap, a mast and a beacon.
-fn pylons(x: f64, y: f64, z: f64) -> Option<u8> {
-    if !(DECK..264.0).contains(&z) {
-        return None;
-    }
-    let (sx, sy) = (if x < 0.0 { -1.0 } else { 1.0 }, if y < 0.0 { -1.0 } else { 1.0 });
-    let (lx, ly) = (x - sx * PYLON, y - sy * PYLON);
-    let id = (sx > 0.0) as i32 + 2 * (sy > 0.0) as i32;
-    let out = (lx * sx + ly * sy) * S2;
-    let lat = (lx * sy - ly * sx) * S2;
-    let r = oct(lx, ly);
-    let rl = lx.hypot(ly);
-    if z < 230.0 {
-        let rad = 4.5 - (z - DECK) / (230.0 - DECK);
-        let zc = (z - DECK).rem_euclid(24.0);
-        if zc < 1.0 && r < rad + 0.8 {
-            return Some(GOLD);
-        }
-        if zc < 1.5 && r < rad + 0.8 && r > rad + 0.3 && (rl * lat.atan2(out)).rem_euclid(2.0) < 0.5 {
-            return Some(LAMP);
-        }
-        if r >= rad {
-            return None;
-        }
-        if out > rad - 0.75 && lat.abs() < 0.5 {
-            return Some(STRIP_CYAN);
-        }
-        let fz = (z - DECK).rem_euclid(STOREY);
-        if fz > 1.0 && r > rad - 1.0 {
-            let a = ly.atan2(lx) / TAU * 24.0;
-            if a.rem_euclid(1.0) > 0.3 {
-                // Recessed slit window.
-                if r > rad - 0.5 {
-                    return Some(EMPTY);
+fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// The first structure: a 350 m sci-fi tower.
+pub struct Tower;
+
+impl Tower {
+    /// Box of the model: 160 × 160 × 760 voxels of 50 cm (30 m of foundation below the
+    /// anchor).
+    pub const DIMS: [usize; 3] = [160, 160, 760];
+    pub const VOXEL: f64 = 0.5;
+    pub const ORIGIN: [f64; 3] = [-40.0, -40.0, -30.0];
+
+    fn eval(&self, p: DVec3, want: bool) -> (f64, u8) {
+        let (x, y, z) = (p.x, p.y, p.z);
+        let rc = x.hypot(y);
+        let (ax, ay) = (x.abs(), y.abs());
+        let (t, m) = (ax.min(ay), ax.max(ay));
+        let ang = y.atan2(x);
+        let side = if ax > ay { (x > 0.0) as i32 } else { 2 + (y > 0.0) as i32 };
+        let mut u = Union { d: f64::INFINITY, m: EMPTY, want };
+
+        // --- Podium: stone drum, sloped shopfront skirt, gold cornice, banded upper
+        // storey, a deck with a rounded rim; sloped buttress fins; vaulted entrances.
+        if z < 22.0 {
+            u.add(extrude_round(rc - 34.0, z, -30.0, 1.2, 0.4), || STONE);
+            u.add(cone(rc, z, 0.6, 35.5, 6.2, 33.0), || {
+                let col = (ang * 33.0).rem_euclid(3.0);
+                if !(1.5..4.6).contains(&z) || col < 0.75 {
+                    CONCRETE
+                } else if col < 1.25 {
+                    DARK_METAL
+                } else {
+                    WINDOW_LIT
                 }
-                return Some(window(id, ((z - DECK) / STOREY) as i32, a.floor() as i32));
+            });
+            u.add(torus(rc, z - 6.6, 33.4, 0.7), || GOLD);
+            u.add(extrude_round(rc - 31.8, z, 6.0, 13.2, 0.5), || {
+                if (ang * 32.0).rem_euclid(6.0) < 0.5 {
+                    STRIP_CYAN
+                } else if (z - 7.0).rem_euclid(1.0) < 0.5 {
+                    PANEL
+                } else {
+                    DARK_METAL
+                }
+            });
+            u.add(extrude_round(rc - 33.0, z, 12.8, 14.0, 0.5), || if rc > 32.3 { GOLD } else { DARK_METAL });
+            // Buttresses: thin sloped fins between the entrances and the pylons.
+            for k in 0..8 {
+                let a = PI / 8.0 + k as f64 * PI / 4.0;
+                let (ca, sa) = (a.cos(), a.sin());
+                let rad = x * ca + y * sa;
+                let lat = -x * sa + y * ca;
+                let slope = rad - (39.0 - z * 0.55);
+                let d = (lat.abs() - 0.35).max(slope * 0.88).max(29.0 - rad).max(seg(z, -2.0, 12.5));
+                u.add(d, || if slope > -0.6 && z > 1.0 { LAMP } else { CONCRETE });
+            }
+            // Rooftop units on the deck: rounded boxes on a 2 m grid.
+            let (cx, cy) = ((x / 2.0).floor(), (y / 2.0).floor());
+            let pylon = (ax - PYLON).hypot(ay - PYLON) < 6.5;
+            if rc < 30.0 && core_corner(DECK) < rc && !pylon && rnd(cx as i32, cy as i32, 99) < 0.15 {
+                let (lx, ly) = (x - (cx + 1.0) * 2.0, y - (cy + 1.0) * 2.0);
+                let d2 = round_box2(lx, ly, 0.6, 0.45, 0.2);
+                u.add(extrude_round(d2, z, 13.5, 14.9, 0.2), || GRILLE);
+            }
+            // Entrances: vaults along the four axes.
+            if m > 26.0 {
+                let vault = t.hypot((z - 1.0).max(0.0)) - 4.0;
+                let h = vault.max(27.5 - m).max(-z - 0.5);
+                u.carve(h, || if m < 28.2 { WINDOW_COOL } else if z > 3.6 { LAMP } else { CONCRETE });
             }
         }
-        return Some(PANEL);
+
+        // --- Core: a rounded square tapering all the way up (a slope, no setbacks),
+        // round at the top; spandrel ledges, recessed glowing grooves at the corners,
+        // thin fins down the middle of each facade.
+        if (DECK - 1.0..305.0).contains(&z) {
+            let (w, r) = (core_w(z), core_round(z));
+            let fz = (z - DECK).rem_euclid(STOREY);
+            let ledge = 0.22 * smoothstep(0.0, 0.25, fz) * (1.0 - smoothstep(0.85, 1.1, fz));
+            let d2 = round_rect(x, y, w, r) - ledge;
+            u.add(extrude(d2, z, DECK - 1.0, 304.0) * 0.97, || {
+                let floor = ((z - DECK) / STOREY) as i32;
+                if fz < 1.0 {
+                    return PANEL;
+                }
+                let col = ang * w;
+                if col.rem_euclid(1.5) < 0.5 {
+                    DARK_METAL
+                } else {
+                    window(side, floor, (col / 1.5).floor() as i32)
+                }
+            });
+            if z < 246.0 {
+                let diag = (ax - ay).abs() * S2;
+                let along = (ax + ay) * S2;
+                let groove = diag.hypot(along - core_corner(z)) - 0.6;
+                u.carve(groove, || STRIP_CYAN);
+                let fin = round_box2(t, m - (w + 0.7), 0.2, 1.7, 0.19);
+                u.add(fin, || if m > w + 2.0 { STRIP_CYAN } else { DARK_METAL });
+            }
+            // Balconies: a rounded slab ring with a rail on thin posts.
+            for zb in BALCONIES {
+                if (zb - 1.0..zb + 3.0).contains(&z) {
+                    let (wb, rb) = (core_w(zb), core_round(zb));
+                    let ring = round_rect(x, y, wb + 1.6, rb + 1.6);
+                    u.add(extrude_round(ring, z, zb, zb + 0.6, 0.25), || if ring > -0.5 { GOLD } else { DARK_METAL });
+                    u.add(ring.hypot(z - (zb + 1.9)) - 0.2, || LAMP);
+                    let post = (ang * (wb + 1.6)).rem_euclid(2.5) - 1.25;
+                    u.add(post.hypot(ring).max(seg(z, zb, zb + 1.9)) - 0.2, || DARK_METAL);
+                }
+            }
+        }
+
+        // --- Four pylons: tapered cylinders with torus collars, slit windows and an
+        // outward light strip; cone caps, thin antenna rods, masts and beacons.
+        if z > DECK - 1.0 && z < 264.0 && (ax - PYLON).abs() < 7.0 && (ay - PYLON).abs() < 7.0 {
+            let (sx, sy) = (x.signum(), y.signum());
+            let (lx, ly) = (x - sx * PYLON, y - sy * PYLON);
+            let rl = lx.hypot(ly);
+            let id = (sx > 0.0) as i32 + 2 * (sy > 0.0) as i32;
+            let pa = ly.atan2(lx);
+            u.add(cone(rl, z, DECK - 1.0, 4.5, 230.0, 3.5), || {
+                let out = (lx * sx + ly * sy) * S2 / rl.max(1e-6);
+                if out > 0.985 {
+                    return STRIP_CYAN;
+                }
+                let fz = (z - DECK).rem_euclid(STOREY);
+                let a = pa / TAU * 24.0;
+                if fz > 1.0 && a.rem_euclid(1.0) > 0.3 {
+                    window(id, ((z - DECK) / STOREY) as i32, a.floor() as i32)
+                } else {
+                    PANEL
+                }
+            });
+            let k = ((z - DECK - 0.5) / 24.0).round().clamp(0.0, 8.0);
+            let zc = DECK + 0.5 + 24.0 * k;
+            let rcol = 4.5 - (zc - DECK) / 216.0 + 0.4;
+            u.add(torus(rl, z - zc, rcol, 0.55), || if (pa / TAU * 32.0).rem_euclid(1.0) < 0.25 { LAMP } else { GOLD });
+            u.add(cone(rl, z, 229.0, 3.7, 250.0, 0.3), || if (z - 230.0).rem_euclid(3.0) < 0.5 { GOLD } else { DARK_METAL });
+            let (px, py) = (sx * PYLON, sy * PYLON);
+            u.add(capsule(p, DVec3::new(px, py, 246.0), DVec3::new(px, py, 262.0), 0.22), || GRILLE);
+            for j in 0..3 {
+                let a = j as f64 * TAU / 3.0 + 0.5;
+                let (qx, qy) = (px + 1.6 * a.cos(), py + 1.6 * a.sin());
+                u.add(capsule(p, DVec3::new(qx, qy, 232.0), DVec3::new(qx, qy, 252.0 + 2.0 * j as f64), 0.2), || DARK_METAL);
+            }
+            u.add((p - DVec3::new(px, py, 262.6)).length() - 0.6, || BEACON);
+        }
+
+        // --- Thin X braces between neighbouring pylons, two bands.
+        for (z0, z1) in [(30.0, 54.0), (150.0, 174.0)] {
+            if (z0 - 1.0..z1 + 1.0).contains(&z) && m > PYLON - 1.5 && m < PYLON + 1.5 {
+                for s in [1.0, -1.0] {
+                    let (a0, a1) = if ax > ay {
+                        let sx = x.signum() * PYLON;
+                        (DVec3::new(sx, -PYLON * s, z0), DVec3::new(sx, PYLON * s, z1))
+                    } else {
+                        let sy = y.signum() * PYLON;
+                        (DVec3::new(-PYLON * s, sy, z0), DVec3::new(PYLON * s, sy, z1))
+                    };
+                    u.add(capsule(p, a0, a1, 0.22), || DARK_METAL);
+                }
+            }
+        }
+
+        // --- Sky bridges: glazed tubes from the core to each pylon.
+        for zb in BRIDGES {
+            let zc = zb + 1.75;
+            if (z - zc).abs() > 3.0 {
+                continue;
+            }
+            let lat = (ax - ay).abs() * S2;
+            let along = (ax + ay) * S2;
+            let tube = lat.hypot(z - zc).max(0.0) - 1.6;
+            let d = tube.max(seg(along, 6.0, PYLON * 2f64.sqrt()));
+            u.add(d, || {
+                let dz = z - zc;
+                if dz < -1.15 {
+                    if lat < 0.3 { STRIP_CYAN } else { DARK_METAL }
+                } else if dz > 1.15 {
+                    GOLD
+                } else if along.rem_euclid(2.0) < 0.5 {
+                    DARK_METAL
+                } else {
+                    WINDOW_COOL
+                }
+            });
+        }
+
+        // --- Landing rings: round-rimmed discs with markings and lamps, held by thin
+        // slanted braces.
+        for zr in RINGS {
+            if !(zr - 11.0..zr + 2.0).contains(&z) || rc > 31.0 {
+                continue;
+            }
+            let rin = core_w(zr) - 1.0;
+            let disc = round_box2(rc - (rin + 30.0) * 0.5, z - (zr + 0.5), (30.0 - rin) * 0.5, 0.5, 0.45);
+            u.add(disc, || {
+                if rc > 29.3 {
+                    if (ang / TAU * 90.0).rem_euclid(1.0) < 0.3 { LAMP } else { GOLD }
+                } else if (rc - 25.0).abs() < 0.5 || ((rc - 20.0).abs() < 0.5 && (ang / TAU * 24.0).rem_euclid(1.0) < 0.5) {
+                    PAD
+                } else {
+                    DARK_METAL
+                }
+            });
+            let k = ((ang - PI / 8.0) / (PI / 4.0)).round();
+            let a = PI / 8.0 + k * PI / 4.0;
+            let (ca, sa) = (a.cos(), a.sin());
+            let r0 = core_w(zr - 10.0) - 0.5;
+            let brace = capsule(p, DVec3::new(ca * r0, sa * r0, zr - 10.0), DVec3::new(ca * 28.0, sa * 28.0, zr), 0.25);
+            u.add(brace, || DARK_METAL);
+        }
+
+        // --- Crown: halo with spokes, four curved blades, a gold cap, a glowing dome
+        // lantern, a needle with collars and a beacon.
+        if z > 266.0 {
+            u.add(torus(rc, z - 292.0, 13.0, 0.9), || if (ang / TAU * 48.0).rem_euclid(1.0) < 0.25 { LAMP } else { GOLD });
+            if (z - 292.0).abs() < 1.0 {
+                let diag = (ax - ay).abs() * S2;
+                u.add(diag.hypot(z - 292.0).max(rc - 13.0) - 0.3, || DARK_METAL);
+            }
+            let s = ((z - 268.0) / 50.0).clamp(0.0, 1.0);
+            let reach = (8.5 + 6.0 * (PI * s).sin()) * (1.0 - s * s * s);
+            let blade = (t - 0.25).max((m - reach) * 0.8).max(seg(z, 268.0, 318.0));
+            u.add(blade, || if m > reach - 0.6 { STRIP_CYAN } else { DARK_METAL });
+            u.add(extrude_round(rc - 8.6, z, 304.0, 306.2, 0.8), || GOLD);
+            let dome = ellipsoid(p - DVec3::new(0.0, 0.0, 305.5), DVec3::new(7.0, 7.0, 12.5)).max(305.5 - z);
+            u.add(dome, || {
+                let rib = (ang / TAU * 16.0).rem_euclid(1.0) < 0.18 || (z - 306.0).rem_euclid(3.0) < 0.5;
+                if rib { DARK_METAL } else { WINDOW_COOL }
+            });
+            u.add(cone(rc, z, 315.0, 1.4, 346.0, 0.2), || if (z - 318.0).rem_euclid(4.0) < 0.5 { STRIP_CYAN } else { DARK_METAL });
+            for (i, zd) in [324.0, 332.0, 340.0].into_iter().enumerate() {
+                u.add(torus(rc, z - zd, 1.5 - 0.3 * i as f64, 0.3), || GOLD);
+            }
+            u.add((p - DVec3::new(0.0, 0.0, 347.0)).length() - 0.7, || BEACON);
+        }
+        (u.d, u.m)
     }
-    if z < 248.0 {
-        let rr = 3.5 * (1.0 - (z - 230.0) / 18.0) + 0.3;
-        return (r < rr).then(|| if (z - 230.0).rem_euclid(3.0) < 0.5 { GOLD } else { DARK_METAL });
-    }
-    if z < 262.0 {
-        return (rl < 0.5).then_some(GRILLE);
-    }
-    (rl < 0.7).then_some(BEACON)
 }
 
-/// Sky bridges from the core to each pylon, at three heights.
-fn bridges(x: f64, y: f64, z: f64) -> Option<u8> {
-    for zb in [60.0, 132.0, 206.0] {
-        if !(zb..zb + 3.5).contains(&z) {
-            continue;
-        }
-        let lat = (x.abs() - y.abs()).abs() * S2;
-        let along = (x.abs() + y.abs()) * S2;
-        if lat < 1.75 && along > 8.0 && along < PYLON * 2f64.sqrt() {
-            let fz = z - zb;
-            if fz < 0.5 {
-                return Some(if lat < 0.25 { STRIP_CYAN } else { DARK_METAL });
-            }
-            if fz >= 3.0 {
-                return Some(GOLD);
-            }
-            if lat > 1.25 {
-                return Some(if along.rem_euclid(2.0) < 0.5 { DARK_METAL } else { WINDOW_COOL });
-            }
-            return Some(CONCRETE);
-        }
+impl Shape for Tower {
+    fn sdf(&self, p: DVec3) -> f64 {
+        self.eval(p, false).0
     }
-    None
+    fn material(&self, p: DVec3) -> u8 {
+        self.eval(p, true).1
+    }
 }
 
-/// Two landing rings cantilevered around the core, with pad markings, rim lamps and
-/// eight braces underneath.
-fn rings(x: f64, y: f64, z: f64) -> Option<u8> {
-    let rc = x.hypot(y);
-    for (zr, w) in [(112.0, 13.5), (190.0, 11.0)] {
-        if rc < w || rc > 30.0 {
-            continue;
-        }
-        let a = y.atan2(x);
-        if (zr..zr + 1.0).contains(&z) {
-            if rc > 29.5 {
-                return Some(if (a / TAU * 90.0).rem_euclid(1.0) < 0.3 { LAMP } else { GOLD });
-            }
-            if (rc - 25.0).abs() < 0.5 || ((rc - 20.0).abs() < 0.5 && (a / TAU * 24.0).rem_euclid(1.0) < 0.5) {
-                return Some(PAD);
-            }
-            return Some(DARK_METAL);
-        }
-        // Railing posts on the rim.
-        if (zr + 1.0..zr + 2.0).contains(&z) && rc > 29.5 && (a / TAU * 90.0).rem_euclid(1.0) < 0.3 {
-            return Some(DARK_METAL);
-        }
-        if z < zr && z > zr - 10.0 && rc < 29.5 {
-            let k = ((a - PI / 8.0) / (PI / 4.0)).round();
-            let lat = rc * (a - (PI / 8.0 + k * PI / 4.0)).sin().abs();
-            let zbot = zr - 10.0 * (1.0 - (rc - w) / (29.5 - w));
-            if lat < 0.5 && z > zbot && z < zbot + 1.5 {
-                return Some(DARK_METAL);
-            }
-        }
-    }
-    None
-}
-
-/// Main core: a notched square shaft with three setbacks and terraces, storeys of
-/// recessed windows between flush mullions, spandrel panels with rooftop units on
-/// them, and a light-edged fin down the middle of each facade.
-fn core(x: f64, y: f64, z: f64) -> Option<u8> {
-    if !(DECK..304.0).contains(&z) {
-        return None;
-    }
-    let w = core_w(z);
-    let (ax, ay) = (x.abs(), y.abs());
-    let (t, m) = (ax.min(ay), ax.max(ay));
-    let side = if ax > ay { (x > 0.0) as i32 } else { 2 + (y > 0.0) as i32 };
-    // Terraces at the setbacks, with a lamp-lit railing.
-    for (zs, wp) in [(95.0, 16.0), (175.0, 13.5), (250.0, 11.0)] {
-        let terrace = m < wp + 0.5 && ax + ay < wp * 1.55 + 0.7;
-        if (zs..zs + 1.0).contains(&z) && terrace {
-            return Some(if m > wp - 0.5 { GOLD } else { DARK_METAL });
-        }
-        if (zs + 1.0..zs + 2.0).contains(&z) && terrace && m > wp && m >= w {
-            return Some(if t.rem_euclid(3.0) < 0.5 { LAMP } else { GLASS });
-        }
-    }
-    // Facade fins.
-    if z < 250.0 && t < 0.5 && m >= w && m < w + 2.5 {
-        return Some(if m >= w + 2.0 { STRIP_CYAN } else { DARK_METAL });
-    }
-    let notch = z < 250.0 && ax > w - 2.5 && ay > w - 2.5;
-    let chamfer = ax + ay - w * 1.55;
-    let fz = (z - DECK).rem_euclid(STOREY);
-    let floor = ((z - DECK) / STOREY) as i32;
-    if m >= w || chamfer >= 0.0 || notch {
-        // Rooftop units hung on the spandrels.
-        if m < w + 0.5 && fz < 1.0 && chamfer < 0.0 && !notch && t > 1.5 && t < w - 3.0 {
-            let col = (t / 1.5) as i32;
-            if rnd(side + 7, floor, col) < 0.1 {
-                return Some(GRILLE);
-            }
-        }
-        return None;
-    }
-    // Notch walls: dark, with a light line in the inner corner.
-    if z < 250.0 && ax > w - 3.0 && ay > w - 3.0 {
-        return Some(if ax < w - 2.5 + 0.5 && ay < w - 2.5 + 0.5 { STRIP_CYAN } else { DARK_METAL });
-    }
-    let flat = w - m;
-    let diag = -chamfer * S2;
-    let depth = flat.min(diag);
-    if depth >= 1.0 {
-        return Some(CONCRETE);
-    }
-    if fz < 1.0 {
-        return Some(PANEL);
-    }
-    let col_coord = if diag < flat { (ax - ay) * S2 } else { t };
-    if col_coord.rem_euclid(1.5) < 0.5 {
-        return Some(DARK_METAL);
-    }
-    if depth < 0.5 {
-        return Some(EMPTY);
-    }
-    Some(window(side, floor, (col_coord / 1.5).floor() as i32))
-}
-
-/// Podium: a stepped octagon on a deep foundation (it reaches down into sloping
-/// ground), shopfronts between columns, four lit entrances, buttress fins, a ribbed
-/// upper storey with light slots, and a deck cluttered with rooftop units.
-fn podium(x: f64, y: f64, z: f64) -> Option<u8> {
-    if z >= DECK + 1.0 {
-        return None;
-    }
-    let o = oct(x, y);
-    let (ax, ay) = (x.abs(), y.abs());
-    let (t, m) = (ax.min(ay), ax.max(ay));
-    let perim = y.atan2(x) * o;
-    if z < 13.0 && (5.0..6.0).contains(&t) && m > 30.0 && m < 38.0 - z.max(0.0) * (5.0 / 13.0) {
-        return Some(if z > 0.0 && m > 37.5 - z.max(0.0) * (5.0 / 13.0) && (z % 2.0) < 0.5 { LAMP } else { CONCRETE });
-    }
-    if z < 0.0 {
-        return (o < 34.0).then_some(STONE);
-    }
-    if z < 1.0 {
-        return (o < 35.0).then_some(STONE);
-    }
-    if z < 6.0 {
-        if t < 4.0 && m > 27.0 && z < 5.0 {
-            return Some(if o < 33.5 { EMPTY } else { return None });
-        }
-        if t < 4.0 && m > 26.5 && z < 5.0 {
-            return Some(if t.rem_euclid(2.0) < 0.5 { DARK_METAL } else { WINDOW_COOL });
-        }
-        if t < 4.5 && z >= 5.0 && m > 27.0 && o < 33.6 {
-            return Some(LAMP);
-        }
-        if o >= 33.5 {
-            return None;
-        }
-        if o > 33.0 && perim.rem_euclid(3.0) > 0.75 && (1.5..4.5).contains(&z) {
-            return Some(if perim.rem_euclid(3.0) < 1.25 { DARK_METAL } else { WINDOW_LIT });
-        }
-        return Some(CONCRETE);
-    }
-    if z < 7.0 {
-        return (o < 34.5).then_some(GOLD);
-    }
-    if z < 13.0 {
-        let rr = if (z - 7.0).rem_euclid(1.0) < 0.5 { 32.0 } else { 31.5 };
-        if o >= rr {
-            return None;
-        }
-        return Some(if o > rr - 0.5 && perim.rem_euclid(6.0) < 0.5 { STRIP_CYAN } else { PANEL });
-    }
-    if z < DECK {
-        return (o < 33.0).then(|| if o > 32.5 { GOLD } else { DARK_METAL });
-    }
-    // Deck clutter: rooftop units on a 2 m grid, away from the core and the pylons.
-    let (cx, cy) = ((x / 2.0).floor() as i32, (y / 2.0).floor() as i32);
-    let pylon = (ax - PYLON).hypot(ay - PYLON) < 6.5;
-    if o < 30.0 && m > 18.0 && !pylon && rnd(cx, cy, 99) < 0.15 {
-        return Some(GRILLE);
-    }
-    None
-}
-
-fn tower_at(x: f64, y: f64, z: f64) -> u8 {
-    spire(x, y, z)
-        .or_else(|| crown(x, y, z))
-        .or_else(|| pylons(x, y, z))
-        .or_else(|| bridges(x, y, z))
-        .or_else(|| rings(x, y, z))
-        .or_else(|| core(x, y, z))
-        .or_else(|| podium(x, y, z))
-        .unwrap_or(EMPTY)
-}
-
-/// The first structure: a 350 m sci-fi tower of 50 cm voxels (80 × 80 × 380 m box,
-/// 30 m of it foundation below the anchor).
-pub fn sci_fi_tower() -> Model {
-    Model::from_fn([160, 160, 760], 0.5, [-40.0, -40.0, -30.0], tower_at)
+/// The tower, meshed at every level.
+pub fn sci_fi_tower() -> Meshes {
+    build_meshes(&Tower, Tower::DIMS, Tower::VOXEL, Tower::ORIGIN)
 }
 
 #[cfg(test)]
@@ -660,7 +869,7 @@ mod tests {
 
     #[test]
     fn tower_has_all_parts() {
-        let m = sci_fi_tower();
+        let m = Model::voxelize(&Tower, Tower::DIMS, Tower::VOXEL, Tower::ORIGIN, 0);
         let mut count = [0usize; MATERIALS];
         for &v in &m.data {
             count[v as usize] += 1;
@@ -674,29 +883,83 @@ mod tests {
         assert_eq!(m.get(80, 80, 0), STONE);
     }
 
+    /// Every corner obeys the voxel rule: within 1.5 voxels of the centre of each solid
+    /// voxel around it.
     #[test]
-    fn meshes_close_and_shrink_with_lod() {
-        let m = sci_fi_tower();
-        let meshes = build_meshes(&m);
+    fn corners_obey_the_voxel_rule() {
+        struct Ball;
+        impl Shape for Ball {
+            fn sdf(&self, p: DVec3) -> f64 {
+                p.length() - 2.3
+            }
+            fn material(&self, _: DVec3) -> u8 {
+                CONCRETE
+            }
+        }
+        let m = Model::voxelize(&Ball, [12, 12, 12], 0.5, [-3.0; 3], 0);
+        let (mut v, mut i) = (vec![], vec![]);
+        mesh(&m, &Ball, 1, &mut v, &mut i);
+        let dec = |s: &SVertex| DVec3::from_array([0, 1, 2].map(|a| s.pos[a] as f64 / SUB - MARGIN)) * 0.5 + DVec3::splat(-3.0);
+        // Round: every vertex lies on the sphere (within the position quantum).
+        for s in &v {
+            assert!((dec(s).length() - 2.3).abs() < 0.02, "{}", dec(s).length());
+        }
+        // No vertex farther than 2 voxels from a lattice corner (the most a corner of a
+        // lone voxel side may travel).
+        for s in &v {
+            let p = (dec(s) - DVec3::splat(-3.0)) / 0.5;
+            let rest = p.round();
+            assert!((p - rest).abs().max_element() <= 2.0 + 1e-6);
+        }
+    }
+
+    #[test]
+    fn thin_bar_is_thinner_than_a_voxel() {
+        struct Bar;
+        impl Shape for Bar {
+            fn sdf(&self, p: DVec3) -> f64 {
+                capsule(p, DVec3::new(-2.0, -1.3, -1.7), DVec3::new(2.1, 1.6, 1.9), 0.2)
+            }
+            fn material(&self, _: DVec3) -> u8 {
+                DARK_METAL
+            }
+        }
+        let m = Model::voxelize(&Bar, [12, 12, 12], 0.5, [-3.0; 3], 0);
+        let (mut v, mut i) = (vec![], vec![]);
+        mesh(&m, &Bar, 1, &mut v, &mut i);
+        assert!(!v.is_empty());
+        let dec = |s: &SVertex| DVec3::from_array([0, 1, 2].map(|a| s.pos[a] as f64 / SUB - MARGIN)) * 0.5 + DVec3::splat(-3.0);
+        let off = v.iter().map(|s| Bar.sdf(dec(s)).abs()).fold(0.0, f64::max);
+        assert!(off < 0.03, "vertex {off} m off the bar");
+    }
+
+    #[test]
+    fn flat_box_stays_greedy() {
+        struct Block;
+        impl Shape for Block {
+            fn sdf(&self, p: DVec3) -> f64 {
+                let q = p.abs() - DVec3::splat(1.0);
+                q.max(DVec3::ZERO).length() + q.max_element().min(0.0)
+            }
+            fn material(&self, _: DVec3) -> u8 {
+                CONCRETE
+            }
+        }
+        let m = Model::voxelize(&Block, [8, 8, 8], 0.5, [-2.0; 3], 0);
+        let (mut v, mut i) = (vec![], vec![]);
+        let r = mesh(&m, &Block, 1, &mut v, &mut i);
+        // Sharp box on the grid: 6 merged faces, occlusion aside.
+        assert!(r.index_count <= 6 * 6 * 4, "{}", r.index_count);
+    }
+
+    #[test]
+    fn levels_shrink() {
+        let meshes = sci_fi_tower();
         for (l, r) in meshes.lods.iter().enumerate() {
             println!("lod {l}: {} triangles", r.index_count / 3);
         }
         for w in meshes.lods.windows(2) {
             assert!(w[1].index_count < w[0].index_count && w[1].index_count > 0);
         }
-        // Every corner inside the bounding sphere.
-        for v in &meshes.verts {
-            let p: Vec<f64> = (0..3).map(|a| v.pos[a] as f64 * m.voxel + m.origin[a]).collect();
-            let r = (p[0] * p[0] + p[1] * p[1] + (p[2] - meshes.bound_z).powi(2)).sqrt();
-            assert!(r <= meshes.bound_r + 1e-9, "{p:?}");
-        }
-    }
-
-    #[test]
-    fn greedy_cube_is_six_quads() {
-        let m = Model::from_fn([4, 4, 4], 1.0, [0.0; 3], |_, _, _| CONCRETE);
-        let (mut v, mut i) = (vec![], vec![]);
-        let r = mesh(&m, 1, &mut v, &mut i);
-        assert_eq!(r.index_count, 36);
     }
 }

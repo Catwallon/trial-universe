@@ -392,7 +392,8 @@ impl Gpu {
             ];
             let mut sattrs = vec![
                 vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R16G16B16A16_UINT, offset: 0 },
-                vk::VertexInputAttributeDescription { location: 1, binding: 0, format: vk::Format::R8G8B8A8_UINT, offset: 8 },
+                vk::VertexInputAttributeDescription { location: 1, binding: 0, format: vk::Format::R8G8B8A8_UINT, offset: 12 },
+                vk::VertexInputAttributeDescription { location: 6, binding: 0, format: vk::Format::R16G16_UINT, offset: 8 },
             ];
             for i in 0..4 {
                 sattrs.push(vk::VertexInputAttributeDescription {

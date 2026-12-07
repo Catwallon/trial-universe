@@ -396,6 +396,7 @@ mod tests {
     /// neighbouring surface corners) over 400 random voxel tiles.
     #[test]
     fn voxel_stretch_on_relief() {
+        use crate::planet::VOXEL_REACH;
         let edits = planet::Edits::default();
         let mut out = vec![Vertex::default(); TILE_VERTS];
         let (mut max, mut over, mut total) = (0f64, 0usize, 0usize);
@@ -417,7 +418,7 @@ mod tests {
                             let q = Vec3::from(out[(b + db) * GRID_V + a + da].pos);
                             let l = (p - q).length() as f64 / VOXEL;
                             max = max.max(l);
-                            over += (l > 1.5) as usize;
+                            over += (l > 2.0 * VOXEL_REACH) as usize;
                             total += 1;
                         }
                     }
@@ -425,7 +426,9 @@ mod tests {
             }
         }
         let frac = over as f64 / total as f64;
-        println!("voxel edges: max ×{max:.3}, {:.4}% over ×1.5 ({over}/{total})", frac * 100.0);
-        assert!(frac < 0.01);
+        // Two corners each within 1.5 cells of the voxel's centre: an edge is 3 cells
+        // at most.
+        println!("voxel edges: max ×{max:.3}, {:.4}% over ×3 ({over}/{total})", frac * 100.0);
+        assert_eq!(over, 0);
     }
 }

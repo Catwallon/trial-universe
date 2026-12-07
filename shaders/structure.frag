@@ -2,11 +2,12 @@
 #extension GL_GOOGLE_include_directive : require
 // Voxel structures: one material per voxel from a fixed palette (mirrors the indices of
 // src/structure.rs), GGX lighting with sky reflections, baked voxel occlusion, panel
-// seams on the voxel grid, self-lit windows and lights, aerial perspective.
+// seams along the voxel faces (which follow the deformed corners), self-lit windows and
+// lights, aerial perspective.
 
 layout(location = 0) in vec3 vRel;
 layout(location = 1) in vec3 vNormal;
-layout(location = 2) in vec3 vLocal;
+layout(location = 2) in vec2 vRest;
 layout(location = 3) flat in uint vMat;
 layout(location = 4) in float vAO;
 layout(location = 5) flat in vec3 vUp;
@@ -49,8 +50,6 @@ const vec3 EMIT[14] = vec3[](
 
 const vec3 SKY = vec3(0.32, 0.45, 0.68) * 0.7;
 const vec3 BOUNCE = vec3(0.16, 0.13, 0.10) * 0.6;
-const float VOXEL = 0.5;
-
 void main() {
     uint m = min(vMat, 13u);
     vec3 N = normalize(vNormal);
@@ -59,13 +58,9 @@ void main() {
     vec3 L = pc.sunDir.xyz;
     vec3 world = pc.camPos.xyz + vRel;
 
-    // Voxel this face belongs to (just inside the face), and the face's own 2D grid.
-    int axis = int(vAxis) >> 1;
-    vec3 nm = vec3(0.0);
-    nm[axis] = (vAxis & 1u) == 0u ? 1.0 : -1.0;
-    vec3 cell = floor(vLocal / VOXEL - nm * 0.5);
-    vec2 g = axis == 0 ? vLocal.yz : axis == 1 ? vLocal.zx : vLocal.xy;
-    g /= VOXEL;
+    // The face's own voxel grid (rest corners), and the voxel it belongs to.
+    vec2 g = vRest;
+    vec3 cell = vec3(floor(g), float(vAxis) * 17.0);
     // Panel seams along the voxel grid, faded out before they alias.
     vec2 fw = fwidth(g);
     vec2 e = abs(fract(g + 0.5) - 0.5);

@@ -1,7 +1,7 @@
 # trial-universe — planète voxel 1/100
 
 Rust + Vulkan 1.3 (ash, winit). Planète de rayon 63,71 km (Terre / 100) en voxels de 25 cm,
-coins déformables (étirement max ×1,5), relief procédural à
+coins déformables (un coin peut aller jusqu'à 1 voxel au-delà de son voxel), relief procédural à
 l'échelle **réelle** de la Terre (1:1), une mer plate, des surfaces en couleurs unies avec
 transitions naturelles, une **ville de tours voxel** sur toutes les terres, façon Coruscant,
 et une **seconde planète martienne** voisine, visible en grand dans le ciel et où
@@ -65,9 +65,9 @@ relief total fait environ 1,7 km (ordre de grandeur Massif central / Pyrénées)
 **Voxels liés, surface lisse.** Le réseau de voxels suit le relief : chaque coin de surface
 est posé sur le relief à sa propre position, et comme les voxels voisins partagent leurs coins,
 la surface est continue, sans marches. Les voxels se cisaillent dans les pentes ; mesuré sur
-845 000 arêtes de 400 tuiles tirées au hasard, l'étirement maximal est de ×1,22, donc la
-règle ×1,5 tient naturellement sur ce relief (test `voxel_stretch_on_relief`). Les coins
-déplacés à la main (±0,25 voxel) s'ajoutent par-dessus.
+845 000 arêtes de 400 tuiles tirées au hasard, l'étirement maximal est de ×1,22, loin de la
+limite de la règle des voxels (×3 au plus, test `voxel_stretch_on_relief`). Les coins
+déplacés à la main (±1 voxel) s'ajoutent par-dessus.
 
 ## Surfaces (`shaders/common.glsl`, `shaders/terrain.frag`)
 
@@ -96,24 +96,46 @@ haut), chaque voxel portant un **matériau** (octet, 0 = vide). Elle est posée 
 par un point d'ancrage et une rotation autour de la verticale ; les voxels et les coins de la
 planète ne sont pas touchés.
 
+**Coins déformables, même règle que la planète** : chaque coin d'un voxel peut aller jusqu'à
+1,5 voxel du centre de ce voxel. Un coin partagé doit respecter tous les voxels pleins qui
+l'entourent : ±1 voxel s'il a des voxels pleins des deux côtés le long d'un axe, jusqu'à
+2 voxels du côté d'un voxel isolé. C'est ce qui permet les surfaces rondes, les pentes et des
+barres plus fines qu'un voxel.
+
+Une structure est décrite par une **forme** (champ de distance signée, en mètres) et une
+fonction de matériaux. Chaque niveau de détail en est voxelisé (un voxel est plein si son
+centre est à moins d'un demi-voxel de la forme, si bien qu'une barre plus fine qu'un voxel
+garde une file de voxels continue), puis chaque coin des faces visibles est tiré sur la
+vraie surface (pas de Newton le long du gradient), borné par la règle. Les normales des
+sommets viennent du gradient (lissées), sauf de part et d'autre d'une arête vive (normale de
+la face) ; l'occlusion ambiante vient du champ de distance.
+
 - **Matériaux** : palette fixe de 13 matériaux (béton, panneau céramique, métal sombre,
   verre, fenêtres éclairées chaudes et froides, bandes lumineuses cyan, balises rouges, or,
   marquages jaunes de plateforme, grilles, lampes, pierre), reprise dans `structure.frag` :
   albédo, rugosité, métal, émission. Les surfaces lumineuses sont atténuées de jour.
-- **La tour** (`sci_fi_tower`) : 350 m de haut, voxels de 50 cm (boîte 160 × 160 × 760,
-  dont 30 m de fondations sous l'ancrage pour les terrains en pente). Podium octogonal à
-  vitrines, entrées éclairées, contreforts et étage nervuré ; fût central à encoches et trois
-  retraits avec terrasses, étages de fenêtres en retrait entre meneaux, ailettes à arête
-  lumineuse, climatiseurs sur les allèges ; quatre pylônes à colliers, fenêtres
-  meurtrières, flèches, mâts et balises ; passerelles vers les pylônes à trois hauteurs ;
-  deux anneaux-plateformes en porte-à-faux avec marquages, feux de bord et jambes de force ;
-  couronne à quatre lames, halo à lampes, lanterne vitrée et aiguille à disques.
-- **Maillage** : quads gloutons (greedy) d'un même matériau et de même occlusion aux
-  coins, occlusion ambiante par sommet calculée sur les voxels ; sommet de 12 octets.
-  **8 niveaux de détail** (voxels de 50 cm à 64 m) : chaque bloc 2×2×2 est plein si 3 de ses
-  voxels le sont, son matériau est tiré au hasard (position hachée) parmi ses voxels visibles,
-  si bien qu'une façade garde de loin sa proportion de fenêtres allumées. 479 000 triangles
-  au niveau 0, 28 au niveau 7.
+- **La tour** (`Tower`) : 350 m de haut, voxels de 50 cm (boîte 160 × 160 × 760, dont 30 m
+  de fondations sous l'ancrage pour les terrains en pente). Tambour de pierre, jupe de
+  vitrines en pente, corniche torique dorée, étage à bandes, pont à bord arrondi, entrées
+  voûtées, contreforts en lames inclinées, climatiseurs arrondis sur le pont ; fût central
+  carré à coins très arrondis qui s'affine en continu sur toute sa hauteur (une pente, pas de
+  retraits) puis devient cylindrique, allèges en léger relief, rainures lumineuses creusées
+  dans les coins, ailettes fines (20 cm) au milieu des façades, deux balcons à garde-corps sur
+  poteaux fins ; quatre pylônes coniques à colliers toriques, fenêtres meurtrières et bande
+  lumineuse, chapeaux coniques, antennes fines, mâts et balises ; croisillons en X (barres de
+  44 cm) entre les pylônes ; passerelles en tubes vitrés ; deux anneaux-plateformes en
+  soucoupe à bord arrondi, tenus par des jambes de force fines ; couronne à quatre lames
+  courbes, halo torique à lampes et rayons, coupole-lanterne vitrée, aiguille conique à
+  disques et balise.
+- **Maillage** : chaque face visible d'un voxel donne un quad aux coins déformés ; les faces
+  restées sur la grille (planes, non déplacées ou décalées d'un bloc, même matériau et même
+  occlusion) sont fusionnées en rectangles (greedy). Sommet de 16 octets : position
+  déformée (1/32 de voxel), normale octaédrique, position de repos sur la face (coutures des
+  panneaux), direction de face, matériau, occlusion. **8 niveaux de détail** (voxels de 50 cm
+  à 64 m), chacun voxelisé depuis la forme, donc lisse lui aussi ; à partir du niveau 1 le
+  matériau est tiré en un point haché du voxel, si bien qu'une façade garde de loin sa
+  proportion de fenêtres allumées. 763 000 triangles au niveau 0, 72 au niveau 7 ; tout est
+  construit en ~1 s au démarrage.
 - **Ville** : chaque face du cube est découpée en cellules de 250 m (1000 voxels) ; une
   cellule porte au plus une tour, décalée et orientée par hachage (≥ 125 m entre voisines,
   coutures comprises), 6 % de cellules vides. Une tour n'est posée que si le sol sous son
@@ -121,13 +143,13 @@ planète ne sont pas touchés.
   planète entière : les cellules sont groupées en morceaux de 4 km, générés par 3 threads à
   l'approche de la caméra (jusqu'à 40 km) et oubliés quand elle s'éloigne.
 - **Rendu** : culling par tour (frustum, horizon, brume, niveau de la mer actuel), niveau de
-  détail choisi pour qu'un voxel couvre au plus 3 px (distance à l'axe de la tour),
+  détail choisi pour qu'un voxel couvre au plus 4 px (distance à l'axe de la tour),
   **un `vkCmdDrawIndexed` instancié par niveau**. Les tours sont dessinées en premier, en une
   seule passe triée d'avant en arrière, avant la prépasse de profondeur du terrain : elles
   cachent le terrain, et une prépasse doublerait le coût de leurs nombreux petits
-  triangles. Coutures de panneaux sur la grille des voxels et teinte légèrement différente
-  par voxel dans le shader.
-- Coût mesuré (Intel PTL, 1600×900) : ~15,5 ms GPU parmi les tours (preset 0), dont ~4-6 ms pour la ville
+  triangles. Coutures de panneaux le long des faces des voxels (qui suivent les coins
+  déformés) et teinte légèrement différente par voxel dans le shader.
+- Coût mesuré (Intel PTL, 1600×900) : ~19 ms GPU parmi les tours (preset 0), ~12 ms au-dessus des toits (preset 9)
   (~8 000 tours dessinées, la plupart au niveau le plus grossier).
 
 ## Mars (`planets.rs`, `terrain.rs`, `shaders/atmosphere.glsl`)
@@ -223,10 +245,14 @@ par arête de face (= quart de méridien / 25 cm). Un coin est identifié par se
 entières sur le cube (X,Y,Z) ∈ [0,N]³ + couche radiale k : un coin sur une arête ou un sommet du
 cube a un identifiant unique quelle que soit la face, les coutures sont exactes par construction.
 
-**Coins déformables.** Chaque coin peut se déplacer de ±0,25 cellule par axe (quantifié en i8,
-résolution ≈ 0,5 mm). Comme deux voxels voisins partagent leurs coins, chaque arête reste dans
-[0,5 ; 1,5] cellule : la contrainte ×1,5 est garantie localement, sans solveur. Un coin sur une
-arête du cube peut glisser sur la face voisine (repli sur le cube).
+**Coins déformables : la règle des voxels.** Un voxel occupe ±0,5 cellule autour de son
+centre ; chacun de ses coins peut aller n'importe où à ±1,5 cellule de ce centre (jusqu'à
+1 voxel au-delà de ses faces, pas plus : de −0,5…0,5 on peut aller à −1,5…1,5, pas à
+−2,5…0,5). Un coin du réseau est partagé par les 8 voxels qui l'entourent ; leurs boîtes
+permises se recoupent en ±1 cellule autour de sa position de repos, d'où son déplacement :
+±1 cellule par axe (quantifié en i8, résolution ≈ 2 mm), garanti localement, sans solveur.
+Une arête mesure donc au plus 3 cellules par axe. Un coin sur une arête du cube peut glisser
+sur la face voisine (repli sur le cube).
 
 **LOD** (`lod.rs`). Un quadtree par face, tuiles de 32×32 quads ; au niveau 0, un quad = un voxel
 et chaque sommet est un vrai coin. Subdivision par erreur en pixels ; les zones contenant des coins

@@ -23,12 +23,14 @@ pub const VOXEL: f64 = 0.25; // 25 cm
 pub const N: i64 = 400_302;
 pub const NF: f64 = N as f64;
 
-/// A voxel may stretch to 1.5× its size. Every corner may travel ±0.25 cell on each
-/// axis, so any edge (two shared corners) stays within [0.5, 1.5] cells per axis —
-/// guaranteed locally, without any constraint solver.
-pub const MAX_STRETCH: f64 = 1.5;
-pub const CORNER_TRAVEL: f64 = (MAX_STRETCH - 1.0) / 2.0;
-/// Corner offsets are quantised to i8: 127 steps = 0.25 cell (≈ 0.5 mm resolution).
+/// Voxel rule: a voxel spans ±0.5 cell around its centre, and each of its corners may
+/// go anywhere within ±1.5 cell of that centre (up to one cell past its own faces, never
+/// further). A lattice corner is shared by the 8 voxels around it, whose allowed boxes
+/// intersect in ±1 cell around the corner's rest position: that is its travel, on each
+/// axis — guaranteed locally, without any constraint solver.
+pub const VOXEL_REACH: f64 = 1.5;
+pub const CORNER_TRAVEL: f64 = VOXEL_REACH - 0.5;
+/// Corner offsets are quantised to i8: 127 steps = 1 cell (≈ 2 mm resolution).
 pub const Q: f64 = CORNER_TRAVEL / 127.0;
 
 /// Face frame: normal axis `n` (sign `n_pos`), tangent axes `u`,`v` with u × v = outward
@@ -130,7 +132,7 @@ pub fn node_position(c: [i64; 3], k: i64, off: Option<[i8; 4]>) -> DVec3 {
 
 /// Surface corner position: the lattice follows the relief, so the corner of node `c`
 /// sits at relief height `h` (m) along its direction. User edits move it by up to
-/// ±0.25 cell on each axis on top of that.
+/// ±1 cell on each axis on top of that (the voxel rule).
 pub fn surface_position(c: [i64; 3], dir: DVec3, h: f64, edit: Option<[i8; 4]>) -> DVec3 {
     match edit {
         Some(o) => {
@@ -210,7 +212,7 @@ impl Edits {
     }
 
     /// Move a corner by `delta` (units of Q, cube axes X,Y,Z + radial), clamped so the
-    /// 1.5× stretch limit always holds.
+    /// voxel rule always holds (±1 cell of travel per axis).
     pub fn nudge(&mut self, c: [i64; 3], k: i64, delta: [i32; 4]) {
         let key = NodeKey::new(c, k);
         let cur = self.map.get(&key).copied().unwrap_or([0; 4]);
@@ -287,15 +289,38 @@ mod tests {
     }
 
     #[test]
-    fn stretch_limit_holds() {
+    fn corners_stay_within_their_voxels_reach() {
+        // Push two neighbouring corners as far apart as possible, and one corner of a
+        // voxel diagonally: every corner stays within 1.5 cells of the centre of each
+        // voxel it belongs to, and can reach exactly that.
         let mut e = Edits::default();
-        let c0 = face_to_cube(4, N / 2, N / 2);
-        let c1 = face_to_cube(4, N / 2 + 1, N / 2);
+        let (i, j) = (N / 2, N / 2);
+        let c0 = face_to_cube(4, i, j);
+        let c1 = face_to_cube(4, i + 1, j);
         e.nudge(c0, 0, [-10_000, 0, 0, 0]);
-        e.nudge(c1, 0, [10_000, 0, 0, 0]);
-        let d = (node_position(c0, 0, e.get(c0, 0)) - node_position(c1, 0, e.get(c1, 0))).length();
-        assert!(d <= MAX_STRETCH * VOXEL * 1.0001, "edge = {} voxels", d / VOXEL);
-        assert!(d >= 1.49 * VOXEL);
+        e.nudge(c1, 0, [10_000, 0, 0, -10_000]);
+        let rest = |c| node_position(c, 0, None);
+        let moved = |c| node_position(c, 0, e.get(c, 0));
+        assert!(((moved(c0) - rest(c0)).length() / VOXEL - 1.0).abs() < 1e-3);
+        let d1 = (moved(c1) - rest(c1)) / VOXEL;
+        assert!((d1.length() - 2f64.sqrt()).abs() < 1e-3, "{d1}");
+        // Edge between them, along the face: 1 cell at rest, 3 at most.
+        let up = rest(c0).normalize();
+        let e = moved(c0) - moved(c1);
+        let d = (e - up * e.dot(up)).length();
+        assert!(d <= 3.0 * VOXEL * 1.001 && d > 2.9 * VOXEL, "edge = {} voxels", d / VOXEL);
+        // Centre of the voxel between c0 and c1 (layer below): c0's offset per axis
+        // stays within 1.5 cells of it.
+        let centre = (rest(c0) + rest(c1) + rest(face_to_cube(4, i, j + 1)) + rest(face_to_cube(4, i + 1, j + 1))) / 4.0
+            - rest(c0).normalize() * VOXEL * 0.5;
+        for c in [c0, c1] {
+            let o = moved(c) - centre;
+            let x = DVec3::X;
+            let y = up.cross(x);
+            for ax in [x, y, up] {
+                assert!(o.dot(ax).abs() <= VOXEL_REACH * VOXEL * 1.01, "{}", o.dot(ax) / VOXEL);
+            }
+        }
     }
 
     #[test]
@@ -306,6 +331,6 @@ mod tests {
         let p = node_position(c, 0, e.get(c, 0));
         let p0 = node_position(c, 0, None);
         assert!(p.z < p0.z);
-        assert!(((p - p0).length() / VOXEL - 0.25).abs() < 0.01);
+        assert!(((p - p0).length() / VOXEL - 1.0).abs() < 0.01);
     }
 }
