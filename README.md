@@ -3,7 +3,8 @@
 Rust + Vulkan 1.3 (ash, winit). Planète de rayon 63,71 km (Terre / 100) en voxels de 25 cm,
 coins déformables (étirement max ×1,5), relief procédural à
 l'échelle **réelle** de la Terre (1:1), une mer plate, des surfaces en couleurs unies avec
-transitions naturelles, et une **seconde planète martienne** voisine, visible en grand dans le ciel et où
+transitions naturelles, une **ville de tours voxel** sur toutes les terres, façon Coruscant,
+et une **seconde planète martienne** voisine, visible en grand dans le ciel et où
 l'on peut se poser.
 
 ```bash
@@ -22,6 +23,7 @@ textures, de modèles 3D ni d'ombres portées.
 | clic gauche | capturer la souris (Échap pour relâcher) |
 | ZQSD / WASD, Espace, C | se déplacer (vitesse ∝ altitude), Maj = ×5, molette = multiplicateur |
 | 1 … 8 | orbite · prairie à 1,7 m · prairie à 60 cm · au-dessus du plus haut sommet · coin du cube · rivage · désert · pente rocheuse |
+| 9 / 0 | la ville vue au-dessus des toits (520 m) · parmi les tours (45 m) |
 | F1 … F4 | Mars vue depuis la Terre · Mars en orbite · au sol sur Mars face à la Terre · cratères martiens |
 | `[` / `]` | baisser / monter le niveau de la mer (10 m, Maj = 100 m) |
 | E / Q | monter / descendre le coin visé (point rouge) |
@@ -85,6 +87,48 @@ Pas de textures : chaque surface a une couleur unie. **Surfaces décidées à l'
   déformées par un bruit (motifs de ~1,5 m et ~6 m) pour ne pas suivre des courbes de niveau, et
   les couleurs sont mélangées selon ces poids.
 - Soleil local : 40° au-dessus de l'horizon où que l'on soit (pas de cycle jour/nuit).
+
+## Structures voxel (`structure.rs`, `city.rs`, `shaders/structure.*`)
+
+Des bâtiments faits de **leurs propres voxels**, indépendants du réseau de la planète : une
+structure est une boîte dense de voxels dans son propre repère (x, y horizontaux, z vers le
+haut), chaque voxel portant un **matériau** (octet, 0 = vide). Elle est posée sur la planète
+par un point d'ancrage et une rotation autour de la verticale ; les voxels et les coins de la
+planète ne sont pas touchés.
+
+- **Matériaux** : palette fixe de 13 matériaux (béton, panneau céramique, métal sombre,
+  verre, fenêtres éclairées chaudes et froides, bandes lumineuses cyan, balises rouges, or,
+  marquages jaunes de plateforme, grilles, lampes, pierre), reprise dans `structure.frag` :
+  albédo, rugosité, métal, émission. Les surfaces lumineuses sont atténuées de jour.
+- **La tour** (`sci_fi_tower`) : 350 m de haut, voxels de 50 cm (boîte 160 × 160 × 760,
+  dont 30 m de fondations sous l'ancrage pour les terrains en pente). Podium octogonal à
+  vitrines, entrées éclairées, contreforts et étage nervuré ; fût central à encoches et trois
+  retraits avec terrasses, étages de fenêtres en retrait entre meneaux, ailettes à arête
+  lumineuse, climatiseurs sur les allèges ; quatre pylônes à colliers, fenêtres
+  meurtrières, flèches, mâts et balises ; passerelles vers les pylônes à trois hauteurs ;
+  deux anneaux-plateformes en porte-à-faux avec marquages, feux de bord et jambes de force ;
+  couronne à quatre lames, halo à lampes, lanterne vitrée et aiguille à disques.
+- **Maillage** : quads gloutons (greedy) d'un même matériau et de même occlusion aux
+  coins, occlusion ambiante par sommet calculée sur les voxels ; sommet de 12 octets.
+  **8 niveaux de détail** (voxels de 50 cm à 64 m) : chaque bloc 2×2×2 est plein si 3 de ses
+  voxels le sont, son matériau est tiré au hasard (position hachée) parmi ses voxels visibles,
+  si bien qu'une façade garde de loin sa proportion de fenêtres allumées. 479 000 triangles
+  au niveau 0, 28 au niveau 7.
+- **Ville** : chaque face du cube est découpée en cellules de 250 m (1000 voxels) ; une
+  cellule porte au plus une tour, décalée et orientée par hachage (≥ 125 m entre voisines,
+  coutures comprises), 6 % de cellules vides. Une tour n'est posée que si le sol sous son
+  emprise est au-dessus de la mer et ne varie pas de plus de 26 m. Rien n'est stocké pour la
+  planète entière : les cellules sont groupées en morceaux de 4 km, générés par 3 threads à
+  l'approche de la caméra (jusqu'à 40 km) et oubliés quand elle s'éloigne.
+- **Rendu** : culling par tour (frustum, horizon, brume, niveau de la mer actuel), niveau de
+  détail choisi pour qu'un voxel couvre au plus 3 px (distance à l'axe de la tour),
+  **un `vkCmdDrawIndexed` instancié par niveau**. Les tours sont dessinées en premier, en une
+  seule passe triée d'avant en arrière, avant la prépasse de profondeur du terrain : elles
+  cachent le terrain, et une prépasse doublerait le coût de leurs nombreux petits
+  triangles. Coutures de panneaux sur la grille des voxels et teinte légèrement différente
+  par voxel dans le shader.
+- Coût mesuré (Intel PTL, 1600×900) : ~15,5 ms GPU parmi les tours (preset 0), dont ~4-6 ms pour la ville
+  (~8 000 tours dessinées, la plupart au niveau le plus grossier).
 
 ## Mars (`planets.rs`, `terrain.rs`, `shaders/atmosphere.glsl`)
 

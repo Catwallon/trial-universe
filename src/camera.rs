@@ -31,7 +31,7 @@ impl Camera {
         c
     }
 
-    /// Views 1-9, 0 on Earth; 11-14 (F1-F4): Mars seen from Earth, Mars from orbit, on
+    /// Views 1-9, 0 (10) on Earth; 11-14 (F1-F4): Mars seen from Earth, Mars from orbit, on
     /// Mars' ground facing Earth, a Martian crater / canyon.
     pub fn preset(&mut self, n: u32) {
         let (planet, dir, alt, pitch, yaw) = match n {
@@ -151,18 +151,32 @@ impl Camera {
 fn earth_preset(n: u32) -> (DVec3, f64, f64, f64) {
     match n {
         1 => (DVec3::new(0.35, 0.25, 1.0), RADIUS * 1.6, -89f64, 0.0),
-        2 => (find_spot(Spot::Meadow).0, 1.7, -12.0, 0.0),
-        3 => (find_spot(Spot::Meadow).0, 0.6, -50.0, 0.0),
+        // Ground views stand in a gap between the city's buildings.
+        2 => (city_gap(find_spot(Spot::Meadow).0), 1.7, -12.0, 0.0),
+        3 => (city_gap(find_spot(Spot::Meadow).0), 0.6, -50.0, 0.0),
         4 => (highest_peak(), 2500.0, -28.0, 0.0),
         6 => {
             let (d, yaw) = find_spot(Spot::Shore);
-            (d, 25.0, -14.0, yaw)
+            (city_gap(d), 25.0, -14.0, yaw)
         }
-        7 => (find_spot(Spot::Desert).0, 1.7, -10.0, 0.0),
+        7 => (city_gap(find_spot(Spot::Desert).0), 1.7, -10.0, 0.0),
+        // Too steep for buildings: no gap needed.
         8 => (find_spot(Spot::Rocky).0, 1.7, -20.0, 0.0),
+        // The city: above its skyline, and down among the towers (at a corner between
+        // building cells, which is always clear).
+        9 => (city_gap(find_spot(Spot::Meadow).0), 520.0, -9.0, 0.6),
+        10 => (city_gap(find_spot(Spot::Meadow).0), 45.0, 9.0, 0.6),
         // Cube corner: three faces meet, shows the lattice seams.
         _ => (DVec3::ONE, 8.0, -70.0, 0.4),
     }
+}
+
+/// Nearest corner between building cells of the city (`city.rs`): buildings stand
+/// ≥ 62 m from it.
+fn city_gap(d: DVec3) -> DVec3 {
+    let (face, i, j) = crate::planet::face_coords(d);
+    let c = crate::city::CELL as f64;
+    crate::city::face_dir(face, (i / c).round() * c, (j / c).round() * c)
 }
 
 fn smoothstep(a: f64, b: f64, x: f64) -> f64 {

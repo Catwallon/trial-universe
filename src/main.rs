@@ -1,4 +1,5 @@
 mod camera;
+mod city;
 mod fields;
 mod gpu;
 mod haze;
@@ -6,6 +7,7 @@ mod lod;
 mod mesh;
 mod planet;
 mod planets;
+mod structure;
 mod sun;
 mod terrain;
 
@@ -116,6 +118,10 @@ struct App {
     gpu_mhz: Vec<f64>,
     /// Clock of the sea animation.
     start: Instant,
+    /// Voxel structures over the home planet's land.
+    city: Option<city::City>,
+    instances: Vec<city::InstGpu>,
+    struct_ranges: [(u32, u32); structure::LODS],
 }
 
 fn fmt_len(m: f64) -> String {
@@ -308,6 +314,10 @@ impl App {
             self.water.extend(part.water.iter().map(|&i| index[p][i as usize]));
         }
         let n_coarse: usize = self.parts.iter().map(|p| p.coarse).sum();
+        if let Some(c) = &mut self.city {
+            let earth = &self.lods[planets::EARTH];
+            c.update(&view_of(planets::EARTH), earth.sea_level, earth.terrain.h_min, &mut self.instances, &mut self.struct_ranges);
+        }
         let lod = &self.lods[here];
         self.lod_us += t0.elapsed().as_secs_f64() * 1e6;
         if self.args.bench > 0 {
@@ -357,7 +367,15 @@ impl App {
             );
             el.exit();
         }
-        let n = gpu.upload(&self.draws, &self.slots, &self.water, n_coarse, &FrameUbo { haze: haze::CONDITIONS[self.haze].ubo() });
+        let n = gpu.upload(
+            &self.draws,
+            &self.slots,
+            &self.water,
+            n_coarse,
+            &FrameUbo { haze: haze::CONDITIONS[self.haze].ubo() },
+            &self.instances,
+            self.struct_ranges,
+        );
 
         let target = match &self.target {
             Some(t) => {
@@ -397,7 +415,7 @@ impl App {
         // Headless-ish capture mode: wait for streaming to settle, then shoot and quit.
         let mut shot = None;
         if let Some(p) = &self.args.screenshot {
-            let idle = self.lods.iter().all(|l| l.idle());
+            let idle = self.lods.iter().all(|l| l.idle()) && self.city.as_ref().is_none_or(|c| c.idle());
             self.idle_frames = if idle { self.idle_frames + 1 } else { 0 };
             if (self.idle_frames > 5 && self.frame >= 24) || self.frame >= self.args.max_frames {
                 shot = Some(p.clone());
@@ -409,13 +427,14 @@ impl App {
         if let Some(path) = gpu.end_frame(&push, &ap, n, shot.as_deref()) {
             let s = lod.stats;
             println!(
-                "captured {} after {} frames | alt {} | drawn {} | cached {} | finest level {}",
+                "captured {} after {} frames | alt {} | drawn {} | cached {} | finest level {} | buildings {:?}",
                 path.display(),
                 self.frame,
                 fmt_len(self.cam.altitude()),
                 s.drawn,
                 s.cached,
-                s.finest_level
+                s.finest_level,
+                self.city.as_ref().map(|c| c.drawn),
             );
             if self.args.screenshot.is_some() {
                 el.exit();
@@ -428,10 +447,11 @@ impl App {
             let s = lod.stats;
             let edits = lod.edits.read().unwrap().len();
             window.set_title(&format!(
-                "{} · {:.0} fps · alt {} · vitesse ×{:.2} · soleil {:02}:{:02} {:+.0}° ×{}{} · tuiles {} affichées / {} en cache / {} en calcul · niveau min {} · coins déplacés {} · mer {:+.0} m · visibilité {} · LOD {:.0}px · {}",
+                "{} · {:.0} fps · alt {} · bâtiments {} · vitesse ×{:.2} · soleil {:02}:{:02} {:+.0}° ×{}{} · tuiles {} affichées / {} en cache / {} en calcul · niveau min {} · coins déplacés {} · mer {:+.0} m · visibilité {} · LOD {:.0}px · {}",
                 planets::name(here),
                 self.frames_since_title as f64 / self.title_t,
                 fmt_len(self.cam.altitude()),
+                self.city.as_ref().map_or(0, |c| c.drawn.iter().sum::<u32>()),
                 self.cam.speed_mult,
                 self.sun.local_hour(self.cam.local()) as u32,
                 (self.sun.local_hour(self.cam.local()).fract() * 60.0) as u32,
@@ -466,8 +486,19 @@ impl ApplicationHandler for App {
             })
             .unwrap(),
         );
-        let gpu = Gpu::new(&window);
+        let mut gpu = Gpu::new(&window);
         println!("GPU: {}", gpu.gpu_name);
+        // The first voxel structure, instanced over the land of the home planet.
+        let t = Instant::now();
+        let tower = structure::build_meshes(&structure::sci_fi_tower());
+        println!(
+            "tower: {} triangles per level {:?} ({:.0} ms)",
+            tower.idx.len() / 3,
+            tower.lods.map(|r| r.index_count / 3),
+            t.elapsed().as_secs_f64() * 1e3
+        );
+        gpu.set_structures(&tower);
+        self.city = Some(city::City::new(planets::terrain(planets::EARTH), &tower));
         // The vertex arena is split between the planets.
         let per = gpu::ARENA_SLOTS / planets::COUNT as u32;
         let arena = gpu.arena.ptr as *mut mesh::Vertex;
@@ -536,6 +567,8 @@ impl ApplicationHandler for App {
                     KeyCode::Digit6 => self.cam.preset(6),
                     KeyCode::Digit7 => self.cam.preset(7),
                     KeyCode::Digit8 => self.cam.preset(8),
+                    KeyCode::Digit9 => self.cam.preset(9),
+                    KeyCode::Digit0 => self.cam.preset(10),
                     KeyCode::F1 => self.cam.preset(11),
                     KeyCode::F2 => self.cam.preset(12),
                     KeyCode::F3 => self.cam.preset(13),
@@ -622,9 +655,13 @@ fn main() {
         gpu_frame_ms: vec![],
         gpu_mhz: vec![],
         start: Instant::now(),
+        city: None,
+        instances: Vec::with_capacity(city::MAX_INSTANCES),
+        struct_ranges: Default::default(),
     };
     el.run_app(&mut app).unwrap();
     // Drop GPU before the window.
+    app.city = None;
     app.lods.clear();
     drop(app.gpu.take());
 }
