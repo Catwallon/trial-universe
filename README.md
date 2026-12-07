@@ -137,14 +137,21 @@ la Terre (hauteurs d'échelle 8 km / 1,2 km, sommet à 80 km), cohérentes avec 
 ciel bleu au sol, horizon plus clair, le ciel s'assombrit en montant et devient noir étoilé
 vers 30–50 km ; depuis l'orbite, limbe lumineux et ombre de la planète dans l'air.
 
-- Sans tables précalculées : l'épaisseur optique le long d'un rayon vient d'une
-  approximation analytique de la fonction de Chapman ; l'intégrale de diffusion est
-  échantillonnée (resserrée vers le point le plus bas du rayon, décalage par pixel).
+- L'épaisseur optique le long d'un rayon vient d'une approximation analytique de la
+  fonction de Chapman ; l'intégrale de diffusion est échantillonnée (resserrée vers le
+  point le plus bas du rayon).
 - Diffusion simple + terme approché de diffusion multiple (qui adoucit l'ombre de la planète).
-- Passe ciel : triangle plein écran dessiné en premier (sans profondeur), disque solaire,
-  étoiles procédurales visibles seulement quand le ciel devant elles est sombre.
+- Calculé une fois par image en basse résolution, puis lu par les pixels : une **table du
+  ciel** (384×192 directions autour de la verticale, lignes resserrées vers l'horizon) et un
+  **volume de perspective aérienne** (192×108 directions × 128 distances, interpolé entre
+  les deux tranches qui encadrent chaque point).
+- Passe ciel : dessinée en dernier, là où rien d'autre ne l'a été ; disque solaire, halo et
+  étoiles procédurales (visibles seulement quand le ciel devant elles est sombre) calculés
+  par pixel, transmittance exacte.
 - Terrain et eau : perspective aérienne (voile bleuté au loin), lumière du soleil filtrée
-  par l'air au-dessus du point, lumière du ciel qui s'éteint au crépuscule.
+  par l'air au-dessus du point, lumière du ciel qui s'éteint au crépuscule. Les deux sont
+  dans la prépasse de profondeur : chaque pixel n'est ombré qu'une fois (le fond sous la mer
+  jamais).
 
 **Visibilité réelle (`haze.rs`).** L'air pur seul laisserait voir une crête à 200 km ; sur
 Terre, les aérosols de la couche limite (poussières, sel, gouttelettes) ramènent la visibilité

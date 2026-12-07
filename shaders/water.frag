@@ -6,7 +6,6 @@
 layout(location = 0) in vec3 vRel;  // sea surface, camera-relative
 layout(location = 4) in float vAlt; // ground altitude under this lattice point (m)
 layout(location = 5) in vec3 vUp;
-layout(location = 6) in float vSurface; // < 1 on the skirts hanging below tile edges
 
 layout(push_constant) uniform PC {
     mat4 viewProj;
@@ -15,6 +14,9 @@ layout(push_constant) uniform PC {
     vec4 params; // xy: viewport, w: sea level (m)
     vec4 camPos; // w: planet radius
 } pc;
+
+// Drawn after the depth prepass (depth EQUAL, no writes): only the visible sea is shaded.
+layout(early_fragment_tests) in;
 
 layout(location = 0) out vec4 outColor;
 
@@ -34,9 +36,6 @@ void main() {
     vec3 L = pc.sunDir.xyz;
     vec3 world = pc.camPos.xyz + vRel;
     float camSea = length(pc.camPos.xyz) - pc.camPos.w - pc.params.w; // camera height over the sea
-
-    // Skirts only plug LOD cracks seen from above; from below they would be curtains.
-    if (camSea < 0.0 && vSurface < 0.999) discard;
 
     vec3 sun = SUN_SPACE * sunTransmittance(EARTH_ATMO, world, L);
     float daylight = smoothstep(-0.12, 0.25, dot(up, L));

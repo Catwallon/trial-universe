@@ -20,6 +20,9 @@ const FIF: usize = FRAMES_IN_FLIGHT as usize;
 const AP_W: u32 = 192;
 const AP_H: u32 = 108;
 const AP_D: u32 = 128;
+/// Sky-view table size: azimuth × zenith angle (shaders/sky_view.glsl).
+const SKY_W: u32 = 384;
+const SKY_H: u32 = 192;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -54,12 +57,14 @@ pub struct ApPush {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    Water,
     Sky,
-    /// Depth prepass of opaque geometry: depth only (no colour writes).
+    /// Depth prepass of the terrain / the water: depth only (no colour writes).
     Prepass,
-    /// Shading pass after the prepass: depth EQUAL, no depth writes.
+    WaterPrepass,
+    /// Shading pass of the terrain / the water after the prepass: depth EQUAL, no
+    /// depth writes.
     Shade,
+    Water,
 }
 
 /// Draw counts per pipeline for one frame.
@@ -124,8 +129,9 @@ pub struct Gpu {
     pipeline: vk::Pipeline,
     pipeline_water: vk::Pipeline,
     pipeline_sky: vk::Pipeline,
-    /// Depth prepass of the terrain.
+    /// Depth prepass of the terrain and of the water.
     pre_terrain: vk::Pipeline,
+    pre_water: vk::Pipeline,
     frames: Vec<Frame>,
     index_buf: Buffer,
     pub arena: Buffer,
@@ -151,6 +157,9 @@ pub struct Gpu {
     ap_desc: vk::DescriptorSet,
     ap_layout: vk::PipelineLayout,
     pipeline_ap: vk::Pipeline,
+    /// Sky-view table (shaders/sky_view.comp): stored as `ap_img[2]`, wraps in azimuth.
+    pipeline_sky_view: vk::Pipeline,
+    sky_sampler: vk::Sampler,
 }
 
 fn find_mem(props: &vk::PhysicalDeviceMemoryProperties, bits: u32, flags: vk::MemoryPropertyFlags) -> Option<u32> {
@@ -237,16 +246,17 @@ impl Gpu {
                     .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                     .descriptor_count(1)
                     .stage_flags(vk::ShaderStageFlags::FRAGMENT),
-                // 18-19: aerial-perspective volume (in-scattering, transmittance).
+                // 18-19: aerial-perspective volume (in-scattering, transmittance), 20: sky-view table.
                 tex(18),
                 tex(19),
+                tex(20),
             ];
             let dsl = device
                 .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding), None)
                 .unwrap();
             let pool_sizes = [
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: FIF as u32 },
-                vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 2 * FIF as u32 },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 3 * FIF as u32 },
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: FIF as u32 },
             ];
             let dpool = device
@@ -293,6 +303,7 @@ impl Gpu {
                 pipeline_water: vk::Pipeline::null(),
                 pipeline_sky: vk::Pipeline::null(),
                 pre_terrain: vk::Pipeline::null(),
+                pre_water: vk::Pipeline::null(),
                 frames: vec![],
                 index_buf: Buffer { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut() },
                 arena: Buffer { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut() },
@@ -313,6 +324,8 @@ impl Gpu {
                 ap_desc: vk::DescriptorSet::null(),
                 ap_layout: vk::PipelineLayout::null(),
                 pipeline_ap: vk::Pipeline::null(),
+                pipeline_sky_view: vk::Pipeline::null(),
+                sky_sampler: vk::Sampler::null(),
             };
             let size = window.inner_size();
             gpu.create_swapchain(size.width, size.height);
@@ -335,8 +348,9 @@ impl Gpu {
                 Kind::Shade,
             );
             gpu.pre_terrain = gpu.build_pipeline(vs, &[], &stride, &coarse_attrs, Kind::Prepass);
-            // Water: same tiles and vertex shader (specialised), a flat opaque surface that
-            // writes depth so it hides its own skirts.
+            // Water: same tiles and vertex shader (specialised), a flat opaque surface; in
+            // the depth prepass too, so the terrain under it is never shaded.
+            gpu.pre_water = gpu.build_pipeline(vs, &[], &stride, &coarse_attrs, Kind::WaterPrepass);
             gpu.pipeline_water = gpu.build_pipeline(
                 vs,
                 include_bytes!(concat!(env!("OUT_DIR"), "/water.frag.spv")),
@@ -414,7 +428,11 @@ impl Gpu {
                 let ap: Vec<_> = gpu
                     .ap_img
                     .iter()
-                    .map(|i| [vk::DescriptorImageInfo { sampler: gpu.ap_sampler, image_view: i.2, image_layout: vk::ImageLayout::GENERAL }])
+                    .enumerate()
+                    .map(|(k, i)| {
+                        let sampler = if k == 2 { gpu.sky_sampler } else { gpu.ap_sampler };
+                        [vk::DescriptorImageInfo { sampler, image_view: i.2, image_layout: vk::ImageLayout::GENERAL }]
+                    })
                     .collect();
                 for (i, info) in ap.iter().enumerate() {
                     writes.push(
@@ -644,10 +662,10 @@ impl Gpu {
         attrs: &[vk::VertexInputAttributeDescription],
         kind: Kind,
     ) -> vk::Pipeline {
-        let water = kind == Kind::Water;
+        let water = matches!(kind, Kind::Water | Kind::WaterPrepass);
         let sky = kind == Kind::Sky;
-        let prepass = kind == Kind::Prepass;
-        let shade = kind == Kind::Shade;
+        let prepass = matches!(kind, Kind::Prepass | Kind::WaterPrepass);
+        let shade = matches!(kind, Kind::Shade | Kind::Water);
         unsafe {
             let load = |bytes: &[u8]| {
                 let code = ash::util::read_spv(&mut std::io::Cursor::new(bytes)).unwrap();
@@ -776,6 +794,29 @@ impl Gpu {
                     .unwrap();
                 self.ap_img.push((image, mem, view));
             }
+            // Sky-view table (2D).
+            let (image, mem) = self.device_image_ci(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(vk::Format::R16G16B16A16_SFLOAT)
+                    .extent(vk::Extent3D { width: SKY_W, height: SKY_H, depth: 1 })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED),
+            );
+            let view = d
+                .create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(image)
+                        .view_type(vk::ImageViewType::TYPE_2D)
+                        .format(vk::Format::R16G16B16A16_SFLOAT)
+                        .subresource_range(color_range()),
+                    None,
+                )
+                .unwrap();
+            self.ap_img.push((image, mem, view));
             let si = vk::SamplerCreateInfo::default()
                 .mag_filter(vk::Filter::LINEAR)
                 .min_filter(vk::Filter::LINEAR)
@@ -783,7 +824,8 @@ impl Gpu {
                 .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
                 .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
             self.ap_sampler = d.create_sampler(&si, None).unwrap();
-            let bindings: Vec<_> = (0..2)
+            self.sky_sampler = d.create_sampler(&si.address_mode_u(vk::SamplerAddressMode::REPEAT), None).unwrap();
+            let bindings: Vec<_> = (0..3)
                 .map(|b| {
                     vk::DescriptorSetLayoutBinding::default()
                         .binding(b)
@@ -795,7 +837,7 @@ impl Gpu {
             self.ap_dsl = d
                 .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings), None)
                 .unwrap();
-            let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 2 }];
+            let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 3 }];
             self.ap_dpool = d
                 .create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None)
                 .unwrap();
@@ -828,14 +870,18 @@ impl Gpu {
             self.ap_layout = d
                 .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&dsls).push_constant_ranges(&pcr), None)
                 .unwrap();
-            let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/ap.comp.spv"));
-            let code = ash::util::read_spv(&mut std::io::Cursor::new(&bytes[..])).unwrap();
-            let cs = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).unwrap();
-            let ci = vk::ComputePipelineCreateInfo::default()
-                .stage(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(cs).name(c"main"))
-                .layout(self.ap_layout);
-            self.pipeline_ap = d.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None).map_err(|e| e.1).unwrap()[0];
-            d.destroy_shader_module(cs, None);
+            let compute = |bytes: &[u8]| {
+                let code = ash::util::read_spv(&mut std::io::Cursor::new(bytes)).unwrap();
+                let cs = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).unwrap();
+                let ci = vk::ComputePipelineCreateInfo::default()
+                    .stage(vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(cs).name(c"main"))
+                    .layout(self.ap_layout);
+                let p = d.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None).map_err(|e| e.1).unwrap()[0];
+                d.destroy_shader_module(cs, None);
+                p
+            };
+            self.pipeline_ap = compute(include_bytes!(concat!(env!("OUT_DIR"), "/ap.comp.spv")));
+            self.pipeline_sky_view = compute(include_bytes!(concat!(env!("OUT_DIR"), "/sky_view.comp.spv")));
         }
     }
 
@@ -874,6 +920,8 @@ impl Gpu {
             let bytes = std::slice::from_raw_parts(ap as *const ApPush as *const u8, std::mem::size_of::<ApPush>());
             d.cmd_push_constants(cmd, self.ap_layout, vk::ShaderStageFlags::COMPUTE, 0, bytes);
             d.cmd_dispatch(cmd, AP_W.div_ceil(8), AP_H.div_ceil(8), 1);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, self.pipeline_sky_view);
+            d.cmd_dispatch(cmd, SKY_W.div_ceil(8), SKY_H.div_ceil(8), 1);
             barrier(
                 vk::PipelineStageFlags2::COMPUTE_SHADER,
                 vk::AccessFlags2::SHADER_STORAGE_WRITE,
@@ -1047,10 +1095,11 @@ impl Gpu {
                     }
                 }
             };
-            // Depth prepass: the visible terrain surface, depth only; the shading pass then
-            // runs each pixel's shader exactly once.
+            // Depth prepass: the visible terrain and sea surface, depth only; the shading
+            // passes then run each pixel's shader exactly once.
             draw(self.pre_terrain, 0, draws.coarse);
             draw(self.pre_terrain, draws.coarse, draws.voxel);
+            draw(self.pre_water, (INDIRECT_WATER * MAX_DRAWS) as u32, draws.water);
             ts(2);
             draw(self.pipeline, 0, draws.coarse);
             draw(self.pipeline, draws.coarse, draws.voxel);
@@ -1204,10 +1253,13 @@ impl Drop for Gpu {
             self.destroy_buffer(&self.index_buf);
             self.destroy_buffer(&self.arena);
             self.device.destroy_pipeline(self.pre_terrain, None);
+            self.device.destroy_pipeline(self.pre_water, None);
             self.device.destroy_pipeline(self.pipeline, None);
             self.device.destroy_pipeline(self.pipeline_water, None);
             self.device.destroy_pipeline(self.pipeline_sky, None);
             self.device.destroy_pipeline(self.pipeline_ap, None);
+            self.device.destroy_pipeline(self.pipeline_sky_view, None);
+            self.device.destroy_sampler(self.sky_sampler, None);
             self.device.destroy_pipeline_layout(self.ap_layout, None);
             self.device.destroy_descriptor_pool(self.ap_dpool, None);
             self.device.destroy_descriptor_set_layout(self.ap_dsl, None);

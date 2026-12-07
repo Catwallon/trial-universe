@@ -30,7 +30,7 @@ layout(location = 2) out vec2 vGrid;
 layout(location = 3) flat out ivec3 vOriginFace;
 layout(location = 4) out float vAlt; // terrain altitude (m); under water: depth = sea - vAlt
 layout(location = 5) out vec3 vUp;
-layout(location = 6) out float vSlope; // landform slope (degrees); water: 0 on skirts
+layout(location = 6) out float vSlope; // landform slope (degrees)
 layout(location = 7) out float vSkirt; // 1 on skirt bottoms (crack fillers)
 layout(location = 8) out float vArid;  // desert field (varies over ~20 km: per vertex is plenty)
 
@@ -78,12 +78,14 @@ void main() {
 
     vec3 rel = inPos + t.offsetStep.xyz;
     vSkirt = local < GRID_VERTS ? 0.0 : 1.0;
-    vSlope = WATER ? 1.0 - vSkirt : inMaterial.x * 90.0; // water: 0 on skirts
+    vSlope = WATER ? 0.0 : inMaterial.x * 90.0;
     if (WATER) {
         // Same tile, projected onto the flat sea surface; where the ground is higher
         // the water ends up below it and the depth test hides it. Skirts hang a little
-        // below it to hide cracks between tiles of different LOD.
-        rel += up * (pc.params.w - alt - 0.6 * vSkirt);
+        // below it to hide cracks between tiles of different LOD, seen from above only:
+        // from under the sea they would be curtains, so they fold flat onto the surface.
+        bool camUnder = length(pc.camPos.xyz) - pc.camPos.w < pc.params.w;
+        rel += up * (pc.params.w - alt - (camUnder ? 0.0 : 0.6 * vSkirt));
     }
     vRel = rel;
     vNormal = octDecode(inNormalOct);

@@ -67,9 +67,16 @@ vec4 surfaceWeights(int planet, vec4 t, float n) {
     return planet == MARS ? marsWeights(t, n) : materialWeights(t, n);
 }
 
-// Boundary noise (~[-1, 1]), features of ~1.5 m and ~6 m. p: planet-frame position (m).
-float boundaryNoise(vec3 p) {
-    return (0.65 * vnoise(p * (1.0 / 6.0)) + 0.35 * vnoise(p * (1.0 / 1.5) + 7.3)) * 2.0 - 1.0;
+// Boundary noise (~[-1, 1]), features of ~1.5 m and ~6 m. p: planet-frame position (m),
+// dist: its distance to the camera (m). Each octave fades out once it is finer than a
+// few pixels (it would only shimmer) and is skipped beyond.
+float boundaryNoise(vec3 p, float dist) {
+    float n = 0.0;
+    float w6 = 1.0 - smoothstep(800.0, 1500.0, dist);
+    if (w6 > 0.0) n += 0.65 * w6 * (vnoise(p * (1.0 / 6.0)) * 2.0 - 1.0);
+    float w1 = 1.0 - smoothstep(200.0, 400.0, dist);
+    if (w1 > 0.0) n += 0.35 * w1 * (vnoise(p * (1.0 / 1.5) + 7.3) * 2.0 - 1.0);
+    return n;
 }
 vec3 aces(vec3 x) {
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);

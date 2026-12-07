@@ -1,7 +1,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
-// Sky and space: atmospheric scattering, sun disc, star field. Drawn first, under
-// everything (no depth test); the terrain covers it.
+// Sky and space: atmospheric scattering (read from the sky-view table, sky_view.glsl),
+// sun disc, star field. Drawn last, only where nothing else was drawn.
 
 layout(location = 0) in vec3 vDir;
 
@@ -17,6 +17,16 @@ layout(location = 0) out vec4 outColor;
 
 #include "common.glsl"
 #include "atmosphere.glsl"
+#include "sky_view.glsl"
+layout(set = 0, binding = 20) uniform sampler2D skyView;
+
+// Transmittance of atmosphere `at` along o + v t, t in [0, tMax].
+vec3 rayTransmittance(Atmo at, vec3 o, vec3 v, float tMax) {
+    vec2 ts = raySphere(o, v, at.R + at.top);
+    float t0 = max(ts.x, 0.0), t1 = min(ts.y, tMax);
+    if (t1 <= t0) return vec3(1.0);
+    return segTransmittance(at, o + v * t0, o + v * t1);
+}
 
 uvec3 starHash(uvec3 v) { // PCG3D
     v = v * 1664525u + 1013904223u;
@@ -72,19 +82,15 @@ void main() {
         }
     }
 
-    // Each planet's air along the ray up to that ground; composed far to near.
-    vec3 ins[2], tr[2];
-    float entry[2];
-    float skyLum = 0.0;
+    // Both planets' air along the ray up to that ground: light from the table,
+    // transmittance (what shows through: sun, stars, ground) exact.
+    vec3 ins = texture(skyView, skyViewUV(skyFrame(cw), v)).rgb;
+    vec3 tr = vec3(1.0);
     for (int p = 0; p < 2; p++) {
         Atmo a = atmoOf(p);
-        vec3 c = cw - a.center;
-        vec2 ts = raySphere(c, v, a.R + a.top);
-        entry[p] = ts.y > 0.0 ? max(ts.x, 0.0) : 1e31;
-        bool inside = length(c) < a.R + a.top;
-        atmosphere(a, c, v, tg, l, inside ? 24 : 12, jitter, ins[p], tr[p]);
-        skyLum += dot(ins[p], vec3(0.2126, 0.7152, 0.0722));
+        tr *= rayTransmittance(a, cw - a.center, v, tg);
     }
+    float skyLum = dot(ins, vec3(0.2126, 0.7152, 0.0722));
 
     vec3 col;
     if (gp >= 0) {
@@ -112,9 +118,7 @@ void main() {
         space *= 1.0 - smoothstep(0.002, 0.03, skyLum);
         col = space;
     }
-    int far = entry[0] > entry[1] ? 0 : 1;
-    col = col * tr[far] + ins[far];
-    col = col * tr[1 - far] + ins[1 - far];
+    col = col * tr + ins;
     if (gp < 0) {
         // Glare (light scattered in the eye / lens): a bright core and a wide halo
         // around the sun, from the ground as from space, dimmed and reddened by the air

@@ -135,6 +135,7 @@ void atmosphereRange(Atmo at, vec3 c, vec3 v, float tMin, float tMax, vec3 l, in
     int nA = tLow <= t0 ? 0 : tLow >= t1 ? n : max(n / 2, 1); // samples before tLow
     int nB = n - nA;
     vec3 sumR = vec3(0.0), sumM = vec3(0.0), msR = vec3(0.0), msM = vec3(0.0);
+    vec3 od = vec3(0.0); // optical depth from a, accumulated along the samples (t ascending)
     for (int i = 0; i < n; i++) {
         bool before = i < nA;
         float u = (float(before ? i : i - nA) + jitter) / float(before ? nA : nB);
@@ -146,7 +147,9 @@ void atmosphereRange(Atmo at, vec3 c, vec3 v, float tMin, float tMax, vec3 l, in
         vec3 p = c + v * t;
         float h = length(p) - at.R;
         float rhoR = exp(-h / at.hR), rhoM = exp(-h / at.hM);
-        vec3 tv = segTransmittance(at, a, p) * dt;
+        vec3 sigma = (at.bR + at.bO) * rhoR + at.bME * rhoM;
+        vec3 tv = exp(-(od + 0.5 * sigma * dt)) * dt;
+        od += sigma * dt;
         vec3 tr = tv * sunTransmittance(at, p, l);
         sumR += rhoR * tr;
         sumM += rhoM * tr;
@@ -190,13 +193,18 @@ vec3 sunAt(int planet, vec3 world, vec3 l) {
 // that misses an atmosphere costs one sphere test.
 #ifdef AP_LUT
 // With the aerial-perspective volume (ap.glsl, computed once per frame by ap.comp):
-// the air from the camera up to the last slice in front of the point comes from the
-// volume, only the short rest of the ray (< 1/12 of it) is marched here, from the
-// point's exact position. Both planets' air are in both parts. Result: what lies at
-// distance dist along v is seen as col * tr + ins.
-// uv: screen position (0..1) of the ray.
+// the air from the camera up to the point is interpolated between the two slices
+// around it (both planets' air). Only beyond the volume's last slice (far out in
+// space) is the rest of the ray marched. Result: what lies at distance dist along v
+// is seen as col * tr + ins. uv: screen position (0..1) of the ray.
 void aerialParts(vec3 cw, vec3 v, float dist, int planet, vec3 l, float jitter, vec2 uv, out vec3 ins, out vec3 tr) {
-    float k = apSliceBelow(dist);
+    if (dist < AP_TMAX) {
+        vec3 uvw = vec3(uv, (apSlice(dist) + 0.5) / float(AP_D));
+        ins = texture(apIns, uvw).rgb;
+        tr = texture(apTr, uvw).rgb;
+        return;
+    }
+    float k = float(AP_D - 1);
     float tk = apDist(k);
     ins = vec3(0.0);
     tr = vec3(1.0);

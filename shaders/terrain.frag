@@ -52,7 +52,7 @@ void main() {
     // --- surface weights: continuous, from landscape-scale inputs only, boundaries
     // broken up by noise.
     vec4 t = vec4(vAlt - sea, vSlope, abs(dot(up, POLE)), vArid);
-    vec4 w = surfaceWeights(planet, t, boundaryNoise(pc.camPos.xyz + vRel));
+    vec4 w = surfaceWeights(planet, t, boundaryNoise(pc.camPos.xyz + vRel, dist));
     w /= max(w.x + w.y + w.z + w.w, 1e-4);
     vec3 albedo = vec3(0.0);
     float rough = 0.0;

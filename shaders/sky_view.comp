@@ -1,0 +1,52 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Sky-view table (sky_view.glsl): for each stored direction, both planets' air marched
+// up to the nearest ground (or out to space), composed far to near.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D skyOut;
+
+layout(push_constant) uniform PC {
+    vec4 right;
+    vec4 up;
+    vec4 fwd;
+    vec4 camPos; // xyz world (Earth frame)
+    vec4 sun;    // xyz sun direction
+    vec4 params;
+    vec4 haze;   // x aerosol extinction at sea level (1/m), y its scale height (m)
+} pc;
+
+#define HAZE pc.haze
+#include "common.glsl"
+#include "atmosphere.glsl"
+#include "sky_view.glsl"
+
+void main() {
+    ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(skyOut);
+    if (any(greaterThanEqual(c, size))) return;
+    vec3 cw = pc.camPos.xyz;
+    vec3 l = normalize(pc.sun.xyz);
+    vec3 v = skyViewDir(skyFrame(cw), (vec2(c) + 0.5) / vec2(size));
+
+    // Nearest solid ground along the ray, on either planet.
+    float tg = 1e30;
+    for (int p = 0; p < 2; p++) {
+        Atmo a = atmoOf(p);
+        vec2 g = raySphere(cw - a.center, v, a.R);
+        if (g.x > 0.0 && g.x < tg) tg = g.x;
+    }
+    vec3 ins[2], tr[2];
+    float entry[2];
+    for (int p = 0; p < 2; p++) {
+        Atmo a = atmoOf(p);
+        vec3 o = cw - a.center;
+        vec2 ts = raySphere(o, v, a.R + a.top);
+        entry[p] = ts.y > 0.0 ? max(ts.x, 0.0) : 1e31;
+        bool inside = length(o) < a.R + a.top;
+        atmosphere(a, o, v, tg, l, inside ? 32 : 16, 0.5, ins[p], tr[p]);
+    }
+    int far = entry[0] > entry[1] ? 0 : 1;
+    vec3 total = ins[far] * tr[1 - far] + ins[1 - far];
+    imageStore(skyOut, c, vec4(total, 0.0));
+}
