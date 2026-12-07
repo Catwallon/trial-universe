@@ -17,7 +17,9 @@
 //! steps along the gradient), clamped by the rule above. Vertex normals come from the
 //! gradient (smooth) except across sharp edges (the face's own normal), ambient
 //! occlusion from the distance field. Faces still lying on the voxel grid (flat,
-//! undeformed or uniformly shifted) are merged into greedy rectangles.
+//! undeformed or uniformly shifted) are merged into greedy rectangles, then each level
+//! is simplified (edge collapses within `SIMPLIFY_ERROR` voxels of that level).
+//! Materials stay in the voxels: the fragment shader looks them up under the surface.
 //!
 //! Rendering: drawn instanced (`city.rs` places the instances, `shaders/structure.*`
 //! shade them). Materials are a fixed palette mirrored in `shaders/structure.frag`.
@@ -151,15 +153,14 @@ impl Model {
     }
 }
 
-/// 16 bytes: position in 1/SUB finest voxels (+MARGIN) and octahedral normal
-/// (2 × u8 in `pos[3]`); rest position of the corner on the face's two tangent axes
-/// (finest voxels: panel seams follow the voxel faces); face direction (±x, ±y, ±z),
-/// material, ambient occlusion (0..3).
+/// 12 bytes: position in 1/SUB finest voxels (+MARGIN) and octahedral normal
+/// (2 × u8 in `pos[3]`); ambient occlusion (0..3) in `attr[0]`. Materials are not in the
+/// vertices (they would split the mesh at every voxel): the fragment shader looks them
+/// up in the level's voxels (`Meshes::materials`), so the mesh simplifies freely.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct SVertex {
     pub pos: [u16; 4],
-    pub rest: [u16; 2],
     pub attr: [u8; 4],
 }
 
@@ -242,8 +243,9 @@ fn oct_u8(n: DVec3) -> u16 {
 }
 
 /// Mesh one level: visible faces of the voxels, corners deformed onto the shape. Faces
-/// left on the grid (flat, same shift, same occlusion and material) are merged into
-/// rectangles; the others are emitted one by one. `scale`: finest voxels per voxel.
+/// left on the grid (flat, same shift, same occlusion) are merged into rectangles, the
+/// others emitted one by one; then the level is simplified. `scale`: finest voxels per
+/// voxel.
 pub fn mesh(m: &Model, shape: &dyn Shape, scale: u16, verts: &mut Vec<SVertex>, idx: &mut Vec<u32>) -> MeshRange {
     let first_index = idx.len() as u32;
     let vertex_offset = verts.len() as i32;
@@ -318,16 +320,11 @@ pub fn mesh(m: &Model, shape: &dyn Shape, scale: u16, verts: &mut Vec<SVertex>, 
         let q = |a: usize| (((p[a] - m.origin[a]) / fine + MARGIN) * SUB).round().clamp(0.0, 65535.0) as u16;
         [q(0), q(1), q(2)]
     };
-    let mut emit = |p: [DVec3; 4], nrm: [DVec3; 4], rest: [[i64; 3]; 4], ao: [u8; 4], dir: usize, a: usize, b: usize, mat: u8| {
+    let mut emit = |p: [DVec3; 4], nrm: [DVec3; 4], ao: [u8; 4]| {
         let vi = (verts.len() - base) as u32;
         for i in 0..4 {
             let e = enc(p[i]);
-            let r = |x: i64| (x * scale as i64) as u16;
-            verts.push(SVertex {
-                pos: [e[0], e[1], e[2], oct_u8(nrm[i])],
-                rest: [r(rest[i][a]), r(rest[i][b])],
-                attr: [dir as u8, mat, ao[i], 0],
-            });
+            verts.push(SVertex { pos: [e[0], e[1], e[2], oct_u8(nrm[i])], attr: [ao[i], 0, 0, 0] });
         }
         // Split along the brighter diagonal (no occlusion anisotropy).
         if ao[0] as u32 + ao[2] as u32 >= ao[1] as u32 + ao[3] as u32 {
@@ -337,9 +334,14 @@ pub fn mesh(m: &Model, shape: &dyn Shape, scale: u16, verts: &mut Vec<SVertex>, 
         }
     };
 
-    // 3. Faces, per direction and slice.
+    // 3. Faces, per direction and slice. Deformed faces wait for their normals: across
+    // a sharp edge a corner takes the face normal, shared by the faces on the same side
+    // (clusters of similar normals per corner) so that the mesh stays connected there.
+    let mut sharp: rustc_hash::FxHashMap<u64, Vec<(DVec3, DVec3)>> = Default::default();
+    // Deformed faces: positions, smooth normal or sharp (corner key, cluster), occlusion.
+    let mut deformed: Vec<([DVec3; 4], [Result<DVec3, (u64, usize)>; 4], [u8; 4])> = Vec::new();
     let mut shifts: rustc_hash::FxHashMap<[i64; 3], u64> = Default::default();
-    for (dir, &(n, s, a, b)) in DIRS.iter().enumerate() {
+    for &(n, s, a, b) in &DIRS {
         let axis = {
             let mut v = DVec3::ZERO;
             v[n] = s as f64;
@@ -360,25 +362,41 @@ pub fn mesh(m: &Model, shape: &dyn Shape, scale: u16, verts: &mut Vec<SVertex>, 
                     if !visible(c, n, s) {
                         continue;
                     }
-                    let mat = m.get(c[0], c[1], c[2]);
                     let cs = [(0, 0), (1, 0), (1, 1), (0, 1)].map(|(ca, cb)| face_corner(c, n, s, a, b, ca, cb));
                     let info = cs.map(corner);
                     let p = [0, 1, 2, 3].map(|i| m.corner_pos(cs[i]) + info[i].disp);
                     let ng = (p[2] - p[0]).cross(p[3] - p[1]).try_normalize().unwrap_or(axis);
                     // Smooth normal from the shape, except across a sharp edge.
                     let nrm = info.map(|ci| if ci.n.dot(ng) > 0.8 { ci.n } else { ng });
+                    let smooth = info.map(|ci| ci.n.dot(ng) > 0.8);
                     let flat = info.iter().all(|ci| (ci.disp - info[0].disp).length_squared() < 1e-10)
                         && nrm.iter().all(|v| v.dot(axis) > 0.99999);
                     let ao = info.map(|ci| ci.ao);
                     if !flat {
-                        emit(p, nrm, cs, ao, dir, a, b, mat);
+                        let n = [0, 1, 2, 3].map(|i| {
+                            if smooth[i] {
+                                return Ok(info[i].n);
+                            }
+                            let k = ckey(cs[i]);
+                            let cl = sharp.entry(k).or_default();
+                            let j = match cl.iter().position(|(first, _)| first.dot(ng) > 0.9) {
+                                Some(j) => j,
+                                None => {
+                                    cl.push((ng, DVec3::ZERO));
+                                    cl.len() - 1
+                                }
+                            };
+                            cl[j].1 += ng;
+                            Err((k, j))
+                        });
+                        deformed.push((p, n, ao));
                         continue;
                     }
                     let q = info[0].disp / m.voxel * 1e4;
                     let qk = [q.x.round() as i64, q.y.round() as i64, q.z.round() as i64];
                     let next = shifts.len() as u64;
                     let shift = *shifts.entry(qk).or_insert(next);
-                    let mut key = mat as u64 | 1 << 63 | shift << 16;
+                    let mut key = 1 << 63 | shift << 16;
                     for (ci, &o) in ao.iter().enumerate() {
                         key |= (o as u64) << (8 + 2 * ci);
                     }
@@ -421,13 +439,115 @@ pub fn mesh(m: &Model, shape: &dyn Shape, scale: u16, verts: &mut Vec<SVertex>, 
                     let disp = corner(cs[0]).disp;
                     let p = cs.map(|c| m.corner_pos(c) + disp);
                     let ao = [0, 1, 2, 3].map(|ci| ((key >> (8 + 2 * ci)) & 3) as u8);
-                    emit(p, [axis; 4], cs, ao, dir, a, b, (key & 0xff) as u8);
+                    emit(p, [axis; 4], ao);
                     ja += w;
                 }
             }
         }
     }
+    for (p, n, ao) in deformed {
+        let nrm = n.map(|v| match v {
+            Ok(v) => v,
+            Err((k, j)) => {
+                let v = sharp[&k][j].1.normalize_or(DVec3::Z);
+                // Snap onto an axis when (nearly) flat, to meet the greedy rectangles.
+                let r = v.abs();
+                if r.max_element() > 0.99999 { v.round() } else { v }
+            }
+        });
+        emit(p, nrm, ao);
+    }
+    simplify(verts, idx, base, first_index as usize, scale);
     MeshRange { first_index, index_count: idx.len() as u32 - first_index, vertex_offset }
+}
+
+/// Geometric error allowed when simplifying a level, in voxels of that level.
+pub const SIMPLIFY_ERROR: f64 = 0.08;
+
+fn oct_decode(e: u16) -> [f32; 3] {
+    let f = |v: u16| (v & 255) as f32 / 255.0 * 2.0 - 1.0;
+    let (mut x, mut y) = (f(e), f(e >> 8));
+    let z = 1.0 - x.abs() - y.abs();
+    let t = (-z).max(0.0);
+    x += if x >= 0.0 { -t } else { t };
+    y += if y >= 0.0 { -t } else { t };
+    let l = (x * x + y * y + z * z).sqrt();
+    [x / l, y / l, z / l]
+}
+
+/// Simplify one level in place (`verts[base..]`, `idx[first..]`, indices relative to
+/// `base`): weld identical vertices, then collapse edges whose removal moves the surface
+/// by less than `SIMPLIFY_ERROR` voxels of the level (aligned points along straight
+/// edges, flat or ruled patches split into many quads, slopes made of voxel steps).
+/// Normals and occlusion weigh in the error; sharp edges stay seams.
+fn simplify(verts: &mut Vec<SVertex>, idx: &mut Vec<u32>, base: usize, first: usize, scale: u16) {
+    if idx.len() == first {
+        return;
+    }
+    // Weld: the mesher emits 4 private vertices per quad.
+    let mut map: rustc_hash::FxHashMap<([u16; 4], u8), u32> = Default::default();
+    let mut welded: Vec<SVertex> = Vec::new();
+    let remap: Vec<u32> = verts[base..]
+        .iter()
+        .map(|v| {
+            *map.entry((v.pos, v.attr[0])).or_insert_with(|| {
+                welded.push(*v);
+                welded.len() as u32 - 1
+            })
+        })
+        .collect();
+    let tris: Vec<u32> = idx[first..].iter().map(|&i| remap[i as usize]).collect();
+
+    // Positions in 1/SUB finest voxels; the error is absolute, in those units.
+    let pos: Vec<[f32; 3]> = welded.iter().map(|v| [v.pos[0] as f32, v.pos[1] as f32, v.pos[2] as f32]).collect();
+    let err = (SIMPLIFY_ERROR * SUB * scale as f64) as f32;
+    // Attributes: normal (3), occlusion (1). The normals do not weigh in: the position
+    // error bounds the shape, and the surviving vertices keep the shape's own normals,
+    // so smooth shading follows (sharp edges stay seams). Occlusion: two steps = `err`.
+    let attrs: Vec<f32> = welded
+        .iter()
+        .flat_map(|v| {
+            let n = oct_decode(v.pos[3]);
+            [n[0], n[1], n[2], v.attr[0] as f32]
+        })
+        .collect();
+    let weights = [0.0, 0.0, 0.0, err / 2.0];
+    let adapter = meshopt::VertexDataAdapter::new(meshopt::typed_to_bytes(&pos), 12, 0).unwrap();
+    let locks = vec![false; welded.len()];
+    let simple = meshopt::simplify_with_attributes_and_locks(
+        &tris,
+        &adapter,
+        &attrs,
+        &weights,
+        4 * 4,
+        &locks,
+        0,
+        err,
+        meshopt::SimplifyOptions::ErrorAbsolute,
+        None,
+    );
+    let mut simple = meshopt::optimize_vertex_cache(&simple, welded.len());
+    let compact = meshopt::optimize_vertex_fetch(&mut simple, &welded);
+    verts.truncate(base);
+    verts.extend_from_slice(&compact);
+    idx.truncate(first);
+    idx.extend_from_slice(&simple);
+}
+
+/// Materials of every level for the fragment shader (`shaders/structure.frag`, std430):
+/// per level `uvec4(dims, byte offset)`, then `vec4(origin, finest voxel)`, then the
+/// material bytes of all levels (x fastest, then y, then z), packed 4 per u32.
+fn pack_materials(models: &[Model], voxel: f64, origin: [f64; 3]) -> Vec<u32> {
+    let mut head = Vec::with_capacity(4 * LODS + 4);
+    let mut bytes: Vec<u8> = Vec::new();
+    for m in models {
+        head.extend([m.dims[0] as u32, m.dims[1] as u32, m.dims[2] as u32, bytes.len() as u32]);
+        bytes.extend_from_slice(&m.data);
+    }
+    head.extend([origin[0] as f32, origin[1] as f32, origin[2] as f32, voxel as f32].map(f32::to_bits));
+    bytes.resize(bytes.len().next_multiple_of(4), 0);
+    head.extend(bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+    head
 }
 
 /// All levels of a structure meshed into shared buffers.
@@ -435,6 +555,8 @@ pub struct Meshes {
     pub verts: Vec<SVertex>,
     pub idx: Vec<u32>,
     pub lods: [MeshRange; LODS],
+    /// Voxel materials of every level (`pack_materials`).
+    pub materials: Vec<u32>,
     /// Finest voxel (m).
     pub voxel: f64,
     /// Decoding of vertex positions: model position = pos × pos_scale + pos_origin.
@@ -445,17 +567,43 @@ pub struct Meshes {
     pub bound_r: f64,
 }
 
+impl Meshes {
+    /// Geometry of each level in bytes: vertices (12 B) and indices (4 B).
+    pub fn lod_bytes(&self) -> [u64; LODS] {
+        std::array::from_fn(|l| {
+            let r = self.lods[l];
+            let end = if l + 1 < LODS { self.lods[l + 1].vertex_offset as usize } else { self.verts.len() };
+            ((end - r.vertex_offset as usize) * size_of::<SVertex>() + r.index_count as usize * 4) as u64
+        })
+    }
+
+    /// Download size of each level: vertices and indices with meshoptimizer's codec
+    /// (`encodeVertexBuffer`, `encodeIndexBuffer`), no general-purpose compression on top.
+    pub fn lod_download_bytes(&self) -> [u64; LODS] {
+        std::array::from_fn(|l| {
+            let r = self.lods[l];
+            let end = if l + 1 < LODS { self.lods[l + 1].vertex_offset as usize } else { self.verts.len() };
+            let v = &self.verts[r.vertex_offset as usize..end];
+            let i = &self.idx[r.first_index as usize..(r.first_index + r.index_count) as usize];
+            (meshopt::encode_vertex_buffer(v).unwrap().len() + meshopt::encode_index_buffer(i, v.len()).unwrap().len()) as u64
+        })
+    }
+}
+
 /// Voxelise and mesh every level of a shape: level l has voxels 2^l × `voxel`, over
 /// the box `dims` (finest voxels) from `origin`.
 pub fn build_meshes(shape: &dyn Shape, dims: [usize; 3], voxel: f64, origin: [f64; 3]) -> Meshes {
     let mut verts = Vec::new();
     let mut idx = Vec::new();
     let mut lods = [MeshRange::default(); LODS];
+    let mut models = Vec::with_capacity(LODS);
     for (l, range) in lods.iter_mut().enumerate() {
         let s = 1usize << l;
         let model = Model::voxelize(shape, dims.map(|d| d.div_ceil(s)), voxel * s as f64, origin, l);
         *range = mesh(&model, shape, s as u16, &mut verts, &mut idx);
+        models.push(model);
     }
+    let materials = pack_materials(&models, voxel, origin);
     let pos_scale = voxel / SUB;
     let pos_origin = origin.map(|o| o - MARGIN * voxel);
     let bound_z = origin[2] + dims[2] as f64 * voxel * 0.5;
@@ -466,7 +614,7 @@ pub fn build_meshes(shape: &dyn Shape, dims: [usize; 3], voxel: f64, origin: [f6
             (p(0) * p(0) + p(1) * p(1) + (p(2) - bound_z).powi(2)).sqrt()
         })
         .fold(0.0, f64::max);
-    Meshes { verts, idx, lods, voxel, pos_origin, pos_scale, bound_z, bound_r }
+    Meshes { verts, idx, lods, materials, voxel, pos_origin, pos_scale, bound_z, bound_r }
 }
 
 // --- Distance-field toolbox ----------------------------------------------------------

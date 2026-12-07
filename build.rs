@@ -7,7 +7,8 @@ fn main() {
     println!("cargo:rerun-if-changed=shaders/atmosphere.glsl");
     println!("cargo:rerun-if-changed=shaders/ap.glsl");
     println!("cargo:rerun-if-changed=shaders/sky_view.glsl");
-    for name in ["terrain.vert", "terrain.frag", "water.frag", "sky.vert", "sky.frag", "ap.comp", "sky_view.comp", "structure.vert", "structure.frag"] {
+    println!("cargo:rerun-if-changed=shaders/structure_mats.glsl");
+    for name in ["terrain.vert", "terrain.frag", "water.frag", "sky.vert", "sky.frag", "ap.comp", "sky_view.comp", "structure.vert", "structure.frag", "structure_wire.frag", "hud.vert", "hud.frag"] {
         let src = format!("shaders/{name}");
         println!("cargo:rerun-if-changed={src}");
         let status = Command::new("glslc")

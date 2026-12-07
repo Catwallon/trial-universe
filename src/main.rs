@@ -1,6 +1,8 @@
 mod camera;
 mod city;
 mod fields;
+mod hud;
+mod stream;
 mod gpu;
 mod haze;
 mod lod;
@@ -44,10 +46,17 @@ struct Args {
     sun_hour: f64,
     /// Window size in physical pixels (default: 1600×900 logical).
     size: Option<(u32, u32)>,
+    /// Debug: structure triangle edges (0 off, 1 over the shading, 2 edges only).
+    wire: u8,
+    /// Simulated download of the buildings from the start, and its speed (Mbit/s).
+    net: bool,
+    net_mbps: f64,
+    /// Jump straight to the wanted level after the lightest one.
+    net_direct: bool,
 }
 
 fn parse_args() -> Args {
-    let mut a = Args { preset: 1, screenshot: None, max_frames: 600, demo_edits: false, bench: 0, still: false, pitch: 0.0, haze: 0, sun_hour: 14.5, size: None };
+    let mut a = Args { preset: 1, screenshot: None, max_frames: 600, demo_edits: false, bench: 0, still: false, pitch: 0.0, haze: 0, sun_hour: 14.5, size: None, wire: 0, net: false, net_mbps: stream::MEDIAN_MBPS, net_direct: false };
     let mut it = std::env::args().skip(1);
     while let Some(s) = it.next() {
         match s.as_str() {
@@ -65,6 +74,16 @@ fn parse_args() -> Args {
                     Some((w.parse().ok()?, h.parse().ok()?))
                 })
             }
+            "--net" => a.net = true,
+            "--net-direct" => {
+                a.net = true;
+                a.net_direct = true;
+            }
+            "--net-mbps" => {
+                a.net = true;
+                a.net_mbps = it.next().and_then(|v| v.parse().ok()).unwrap_or(stream::MEDIAN_MBPS);
+            }
+            "--wire" => a.wire = it.next().and_then(|v| v.parse().ok()).unwrap_or(1).min(2),
             "--max-frames" => a.max_frames = it.next().and_then(|v| v.parse().ok()).unwrap_or(600),
             _ => eprintln!("unknown argument: {s}"),
         }
@@ -122,6 +141,9 @@ struct App {
     city: Option<city::City>,
     instances: Vec<city::InstGpu>,
     struct_ranges: [(u32, u32); structure::LODS],
+    /// Geometry bytes and triangles of one building per level (on-screen totals).
+    struct_bytes: [u64; structure::LODS],
+    struct_tris: [u32; structure::LODS],
 }
 
 fn fmt_len(m: f64) -> String {
@@ -317,6 +339,8 @@ impl App {
         if let Some(c) = &mut self.city {
             let earth = &self.lods[planets::EARTH];
             c.update(&view_of(planets::EARTH), earth.sea_level, earth.terrain.h_min, &mut self.instances, &mut self.struct_ranges);
+            // Real elapsed time (a slow frame still downloads its share).
+            c.stream.end(raw_dt.min(1.0));
         }
         let lod = &self.lods[here];
         self.lod_us += t0.elapsed().as_secs_f64() * 1e6;
@@ -372,7 +396,34 @@ impl App {
             &self.slots,
             &self.water,
             n_coarse,
-            &FrameUbo { haze: haze::CONDITIONS[self.haze].ubo() },
+            &{
+                // Buildings drawn this frame, each counted with its level's geometry.
+                let (mut n, mut bytes, mut tris) = (0u64, 0u64, 0u64);
+                for (l, &(_, c)) in self.struct_ranges.iter().enumerate() {
+                    n += c as u64;
+                    bytes += c as u64 * self.struct_bytes[l];
+                    tris += c as u64 * self.struct_tris[l] as u64;
+                }
+                let mut lines = vec![format!("BATIMENTS {n}  GEOMETRIE {:.1} MO  {:.2} M TRIS", bytes as f64 / 1e6, tris as f64 / 1e6)];
+                if let Some(s) = self.city.as_ref().map(|c| &c.stream).filter(|s| s.on) {
+                    let t = |v: Option<f64>| v.map_or("-".to_string(), |v| format!("{v:.1} S"));
+                    lines[0] += &format!("  ({} EN ATTENTE)", s.waiting);
+                    lines.push(format!(
+                        "{} {:.0} MBPS {:.1} S  RECU {:.1} MO  RESTE {:.1} MO  VUS {}  1KM {}  FINI {}",
+                        if s.direct { "DIRECT" } else { "PALIERS" },
+                        s.mbps,
+                        s.t,
+                        s.received as f64 / 1e6,
+                        s.missing as f64 / 1e6,
+                        t(s.all_shown),
+                        t(s.near_done),
+                        t(s.all_done),
+                    ));
+                }
+                let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+                let (text, width) = hud::pack(&refs);
+                FrameUbo { haze: haze::CONDITIONS[self.haze].ubo(), text, text_len: [width, lines.len() as u32, 0, 0] }
+            },
             &self.instances,
             self.struct_ranges,
         );
@@ -498,7 +549,13 @@ impl ApplicationHandler for App {
             t.elapsed().as_secs_f64() * 1e3
         );
         gpu.set_structures(&tower);
-        self.city = Some(city::City::new(planets::terrain(planets::EARTH), &tower));
+        gpu.struct_wire = self.args.wire;
+        self.struct_bytes = tower.lod_bytes();
+        self.struct_tris = tower.lods.map(|r| r.index_count / 3);
+        let sizes = tower.lod_download_bytes();
+        eprintln!("download size per level (meshopt codec): {sizes:?}");
+        let stream = stream::Stream::new(sizes, self.args.net_mbps, self.args.net, self.args.net_direct);
+        self.city = Some(city::City::new(planets::terrain(planets::EARTH), &tower, stream));
         // The vertex arena is split between the planets.
         let per = gpu::ARENA_SLOTS / planets::COUNT as u32;
         let arena = gpu.arena.ptr as *mut mesh::Vertex;
@@ -544,6 +601,27 @@ impl ApplicationHandler for App {
                 self.keys.insert(code);
                 match code {
                     KeyCode::Escape => self.set_grab(false),
+                    KeyCode::KeyN if !event.repeat => {
+                        // Off → step by step → direct → off, each from scratch.
+                        if let Some(c) = self.city.as_mut() {
+                            let (on, direct) = match (c.stream.on, c.stream.direct) {
+                                (false, _) => (true, false),
+                                (true, false) => (true, true),
+                                (true, true) => (false, false),
+                            };
+                            c.stream.restart(on, direct);
+                        }
+                    }
+                    KeyCode::KeyH if !event.repeat => {
+                        if let Some(g) = self.gpu.as_mut() {
+                            g.hud = !g.hud;
+                        }
+                    }
+                    KeyCode::KeyG if !event.repeat => {
+                        if let Some(g) = self.gpu.as_mut() {
+                            g.struct_wire = (g.struct_wire + 1) % 3;
+                        }
+                    }
                     KeyCode::KeyV if !event.repeat => self.haze = (self.haze + 1) % haze::CONDITIONS.len(),
                     KeyCode::KeyT if !event.repeat => self.sun.paused = !self.sun.paused,
                     KeyCode::Comma | KeyCode::Period => {
@@ -658,6 +736,8 @@ fn main() {
         city: None,
         instances: Vec::with_capacity(city::MAX_INSTANCES),
         struct_ranges: Default::default(),
+        struct_bytes: [0; structure::LODS],
+        struct_tris: [0; structure::LODS],
     };
     el.run_app(&mut app).unwrap();
     // Drop GPU before the window.

@@ -15,6 +15,7 @@
 use crate::haze::Haze;
 use crate::lod::View;
 use crate::planet::{FACES, N, NF, RADIUS, warp};
+use crate::stream::Stream;
 use crate::structure::{LODS, Meshes};
 use crate::terrain::Terrain;
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -95,6 +96,8 @@ pub struct City {
     pub drawn: [u32; LODS],
     pub loaded: usize,
     by_lod: [Vec<InstGpu>; LODS],
+    /// Simulated download of the buildings (N toggles); decides the level drawn.
+    pub stream: Stream,
 }
 
 /// Unit direction of continuous face coordinates (cells).
@@ -163,7 +166,7 @@ fn generate(t: &Terrain, face: u8, cx: u32, cy: u32) -> Vec<Inst> {
 }
 
 impl City {
-    pub fn new(terrain: &'static Terrain, m: &Meshes) -> City {
+    pub fn new(terrain: &'static Terrain, m: &Meshes, stream: Stream) -> City {
         let per_face = ((N + CELL * CHUNK - 1) / (CELL * CHUNK)) as u32;
         let mut chunks = Vec::new();
         for face in 0..6u8 {
@@ -211,6 +214,7 @@ impl City {
             drawn: [0; LODS],
             loaded: 0,
             by_lod: Default::default(),
+            stream,
         }
     }
 
@@ -264,6 +268,7 @@ impl City {
         };
 
         let mut wanted: Vec<(f64, usize)> = Vec::new();
+        self.stream.begin();
         self.loaded = 0;
         for l in &mut self.by_lod {
             l.clear();
@@ -289,7 +294,7 @@ impl City {
             if !visible(ch.dir * (RADIUS + 3000.0), reach + 3000.0) {
                 continue;
             }
-            for b in list {
+            for (bi, b) in list.iter().enumerate() {
                 if b.ground < sea + 1.0 {
                     continue;
                 }
@@ -309,7 +314,10 @@ impl City {
                 let h = rel.dot(up).clamp(-30.0, 350.0);
                 let near = ((rel - up * h).length() - FOOTPRINT * 1.2).max(1.0);
                 let px = self.voxel * proj_scale / near;
-                let lod = lod_for(px);
+                // Stable id: chunk and rank in it (generation is deterministic).
+                let Some(lod) = self.stream.draw_level((ci as u64) << 24 | bi as u64, dist, lod_for(px)) else {
+                    continue;
+                };
                 let r = (b.pos - v.pos).as_vec3();
                 self.by_lod[lod].push(InstGpu {
                     rel: [r.x, r.y, r.z, 0.0],

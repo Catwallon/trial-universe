@@ -42,6 +42,9 @@ pub struct Push {
 pub struct FrameUbo {
     /// x: aerosol extinction at sea level (1/m), y: its scale height (m).
     pub haze: [f32; 4],
+    /// Debug lines (`hud::pack`); x: longest line, y: lines.
+    pub text: [u32; crate::hud::CHARS * crate::hud::LINES / 4],
+    pub text_len: [u32; 4],
 }
 
 /// Push constants of the aerial-perspective pass (see shaders/ap.comp).
@@ -69,6 +72,10 @@ enum Kind {
     Water,
     /// Depth test and write, shaded at once (no prepass).
     Opaque,
+    /// Debug: triangle edges (polygon mode LINE) over what is drawn, no depth writes.
+    Wire,
+    /// Debug text over everything: no depth test.
+    Hud,
 }
 
 /// Draw counts per pipeline for one frame.
@@ -142,9 +149,18 @@ pub struct Gpu {
     pre_water: vk::Pipeline,
     /// Voxel structures: depth test + write and shading in one pass.
     pipeline_struct: vk::Pipeline,
+    /// Debug: edges of the structures' triangles (null if the GPU lacks fillModeNonSolid).
+    pipeline_struct_wire: vk::Pipeline,
+    /// Debug text, top left (`FrameUbo::text`).
+    pipeline_hud: vk::Pipeline,
+    pub hud: bool,
+    /// Debug: 0 = off, 1 = edges over the shaded structures, 2 = edges only (G cycles).
+    pub struct_wire: u8,
     /// Meshes of every structure level (`set_structures`).
     struct_vb: Option<Buffer>,
     struct_ib: Option<Buffer>,
+    /// Voxel materials of every structure level (binding 24, `structure::pack_materials`).
+    struct_mats: Option<Buffer>,
     struct_lods: [MeshRange; LODS],
     frames: Vec<Frame>,
     index_buf: Buffer,
@@ -222,9 +238,10 @@ impl Gpu {
             let gpu_name = CStr::from_ptr(props.device_name.as_ptr()).to_string_lossy().into_owned();
             let feats = instance.get_physical_device_features(pdev);
             let mdi = feats.multi_draw_indirect == vk::TRUE;
+            let wire = feats.fill_mode_non_solid == vk::TRUE;
 
             let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true);
-            let base = vk::PhysicalDeviceFeatures::default().multi_draw_indirect(mdi);
+            let base = vk::PhysicalDeviceFeatures::default().multi_draw_indirect(mdi).fill_mode_non_solid(wire);
             let mut f2 = vk::PhysicalDeviceFeatures2::default().features(base).push_next(&mut f13);
             let prio = [1.0f32];
             let qci = [vk::DeviceQueueCreateInfo::default().queue_family_index(qfi).queue_priorities(&prio)];
@@ -259,17 +276,23 @@ impl Gpu {
                     .binding(12)
                     .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                     .descriptor_count(1)
-                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                    .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
                 // 18-19: aerial-perspective volume (in-scattering, transmittance), 20: sky-view table.
                 tex(18),
                 tex(19),
                 tex(20),
+                // 24: voxel materials of the structures.
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(24)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::FRAGMENT),
             ];
             let dsl = device
                 .create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding), None)
                 .unwrap();
             let pool_sizes = [
-                vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: FIF as u32 },
+                vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 2 * FIF as u32 },
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 3 * FIF as u32 },
                 vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: FIF as u32 },
             ];
@@ -319,8 +342,13 @@ impl Gpu {
                 pre_terrain: vk::Pipeline::null(),
                 pre_water: vk::Pipeline::null(),
                 pipeline_struct: vk::Pipeline::null(),
+                pipeline_struct_wire: vk::Pipeline::null(),
+                pipeline_hud: vk::Pipeline::null(),
+                hud: true,
+                struct_wire: 0,
                 struct_vb: None,
                 struct_ib: None,
+                struct_mats: None,
                 struct_lods: [MeshRange::default(); LODS],
                 frames: vec![],
                 index_buf: Buffer { buf: vk::Buffer::null(), mem: vk::DeviceMemory::null(), ptr: std::ptr::null_mut() },
@@ -392,8 +420,7 @@ impl Gpu {
             ];
             let mut sattrs = vec![
                 vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R16G16B16A16_UINT, offset: 0 },
-                vk::VertexInputAttributeDescription { location: 1, binding: 0, format: vk::Format::R8G8B8A8_UINT, offset: 12 },
-                vk::VertexInputAttributeDescription { location: 6, binding: 0, format: vk::Format::R16G16_UINT, offset: 8 },
+                vk::VertexInputAttributeDescription { location: 1, binding: 0, format: vk::Format::R8G8B8A8_UINT, offset: 8 },
             ];
             for i in 0..4 {
                 sattrs.push(vk::VertexInputAttributeDescription {
@@ -411,6 +438,22 @@ impl Gpu {
                 &sbind,
                 &sattrs,
                 Kind::Opaque,
+            );
+            if wire {
+                gpu.pipeline_struct_wire = gpu.build_pipeline(
+                    svs,
+                    include_bytes!(concat!(env!("OUT_DIR"), "/structure_wire.frag.spv")),
+                    &sbind,
+                    &sattrs,
+                    Kind::Wire,
+                );
+            }
+            gpu.pipeline_hud = gpu.build_pipeline(
+                include_bytes!(concat!(env!("OUT_DIR"), "/hud.vert.spv")),
+                include_bytes!(concat!(env!("OUT_DIR"), "/hud.frag.spv")),
+                &[],
+                &[],
+                Kind::Hud,
             );
             // Sky: full-screen triangle under everything (atmosphere, sun, stars).
             gpu.pipeline_sky = gpu.build_pipeline(
@@ -556,7 +599,7 @@ impl Gpu {
     pub fn set_structures(&mut self, m: &Meshes) {
         unsafe {
             self.device.device_wait_idle().unwrap();
-            for b in [self.struct_vb.take(), self.struct_ib.take()].into_iter().flatten() {
+            for b in [self.struct_vb.take(), self.struct_ib.take(), self.struct_mats.take()].into_iter().flatten() {
                 self.destroy_buffer(&b);
             }
             let vb_size = std::mem::size_of_val(m.verts.as_slice());
@@ -564,6 +607,22 @@ impl Gpu {
             std::ptr::copy_nonoverlapping(m.verts.as_ptr() as *const u8, vb.ptr, vb_size);
             let ib = self.host_buffer((m.idx.len() * 4) as u64, vk::BufferUsageFlags::INDEX_BUFFER);
             std::ptr::copy_nonoverlapping(m.idx.as_ptr() as *const u8, ib.ptr, m.idx.len() * 4);
+            let mats = self.host_buffer((m.materials.len() * 4) as u64, vk::BufferUsageFlags::STORAGE_BUFFER);
+            std::ptr::copy_nonoverlapping(m.materials.as_ptr() as *const u8, mats.ptr, m.materials.len() * 4);
+            let bi = [vk::DescriptorBufferInfo { buffer: mats.buf, offset: 0, range: vk::WHOLE_SIZE }];
+            let writes: Vec<_> = self
+                .frames
+                .iter()
+                .map(|f| {
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(f.desc)
+                        .dst_binding(24)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .buffer_info(&bi)
+                })
+                .collect();
+            self.device.update_descriptor_sets(&writes, &[]);
+            self.struct_mats = Some(mats);
             self.struct_vb = Some(vb);
             self.struct_ib = Some(ib);
             self.struct_lods = m.lods;
@@ -743,6 +802,8 @@ impl Gpu {
         let sky = kind == Kind::Sky;
         let prepass = matches!(kind, Kind::Prepass | Kind::WaterPrepass);
         let shade = matches!(kind, Kind::Shade | Kind::Water);
+        let wire = kind == Kind::Wire;
+        let hud = kind == Kind::Hud;
         unsafe {
             let load = |bytes: &[u8]| {
                 let code = ash::util::read_spv(&mut std::io::Cursor::new(bytes)).unwrap();
@@ -770,9 +831,13 @@ impl Gpu {
             let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
             let vp = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
             let rs = vk::PipelineRasterizationStateCreateInfo::default()
-                .polygon_mode(vk::PolygonMode::FILL)
+                .polygon_mode(if wire { vk::PolygonMode::LINE } else { vk::PolygonMode::FILL })
+                // Edges pulled toward the camera (reversed Z) so they win over their faces.
+                .depth_bias_enable(wire)
+                .depth_bias_constant_factor(if wire { 4.0 } else { 0.0 })
+                .depth_bias_slope_factor(if wire { 1.5 } else { 0.0 })
                 // Water is seen from below too.
-                .cull_mode(if water || sky { vk::CullModeFlags::NONE } else { vk::CullModeFlags::BACK })
+                .cull_mode(if water || sky || hud { vk::CullModeFlags::NONE } else { vk::CullModeFlags::BACK })
                 .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
                 .line_width(1.0);
             let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
@@ -781,9 +846,15 @@ impl Gpu {
                 // cleared 0 = infinity): it is never shaded under the terrain.
                 // The shading pass of prepassed geometry only shades the surface the
                 // prepass kept.
-                .depth_test_enable(true)
-                .depth_write_enable(!sky && !shade)
-                .depth_compare_op(if sky || shade { vk::CompareOp::EQUAL } else { vk::CompareOp::GREATER }); // reversed Z
+                .depth_test_enable(!hud)
+                .depth_write_enable(!sky && !shade && !wire && !hud)
+                .depth_compare_op(if sky || shade {
+                    vk::CompareOp::EQUAL
+                } else if wire {
+                    vk::CompareOp::GREATER_OR_EQUAL
+                } else {
+                    vk::CompareOp::GREATER
+                }); // reversed Z
             let cba = [vk::PipelineColorBlendAttachmentState::default()
                 .color_write_mask(if prepass { vk::ColorComponentFlags::empty() } else { vk::ColorComponentFlags::RGBA })
                 .blend_enable(false)
@@ -1194,9 +1265,12 @@ impl Gpu {
                 d.cmd_bind_vertex_buffers(cmd, 0, &[vb.buf, inst_buf], &[0, 0]);
                 d.cmd_bind_index_buffer(cmd, ib.buf, 0, vk::IndexType::UINT32);
                 d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::ALL_GRAPHICS, 0, bytes);
+                // params.z: the level, whose voxels hold the materials.
+                let level_offset = std::mem::offset_of!(Push, params) as u32 + 8;
                 for (l, &(first, count)) in draws.structs.iter().enumerate() {
                     let r = self.struct_lods[l];
                     if count > 0 && r.index_count > 0 {
+                        d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::ALL_GRAPHICS, level_offset, &(l as f32).to_ne_bytes());
                         d.cmd_draw_indexed(cmd, r.index_count, count, r.first_index, r.vertex_offset, first);
                     }
                 }
@@ -1204,7 +1278,9 @@ impl Gpu {
             // Structures first, shaded at once (front to back): they hide the terrain.
             // Then the depth prepass of the visible terrain and sea surface, depth only;
             // their shading passes then run each pixel's shader exactly once.
-            draw_structs(self.pipeline_struct);
+            if self.struct_wire != 2 || self.pipeline_struct_wire == vk::Pipeline::null() {
+                draw_structs(self.pipeline_struct);
+            }
             draw(self.pre_terrain, 0, draws.coarse);
             draw(self.pre_terrain, draws.coarse, draws.voxel);
             draw(self.pre_water, (INDIRECT_WATER * MAX_DRAWS) as u32, draws.water);
@@ -1219,6 +1295,16 @@ impl Gpu {
             d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[desc], &[]);
             d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::ALL_GRAPHICS, 0, bytes);
             d.cmd_draw(cmd, 3, 1, 0, 0);
+            // Debug: the structures' triangle edges, over everything drawn.
+            if self.struct_wire != 0 && self.pipeline_struct_wire != vk::Pipeline::null() {
+                draw_structs(self.pipeline_struct_wire);
+            }
+            if self.hud {
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline_hud);
+                d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[desc], &[]);
+                d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::ALL_GRAPHICS, 0, bytes);
+                d.cmd_draw(cmd, 6, 1, 0, 0);
+            }
             d.cmd_end_rendering(cmd);
             ts(4);
 
@@ -1364,7 +1450,9 @@ impl Drop for Gpu {
             self.device.destroy_pipeline(self.pre_terrain, None);
             self.device.destroy_pipeline(self.pre_water, None);
             self.device.destroy_pipeline(self.pipeline_struct, None);
-            for b in [&self.struct_vb, &self.struct_ib].into_iter().flatten() {
+            self.device.destroy_pipeline(self.pipeline_struct_wire, None);
+            self.device.destroy_pipeline(self.pipeline_hud, None);
+            for b in [&self.struct_vb, &self.struct_ib, &self.struct_mats].into_iter().flatten() {
                 self.destroy_buffer(b);
             }
             self.device.destroy_pipeline(self.pipeline, None);

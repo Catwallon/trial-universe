@@ -7,17 +7,16 @@
 
 layout(location = 0) in vec3 vRel;
 layout(location = 1) in vec3 vNormal;
-layout(location = 2) in vec2 vRest;
-layout(location = 3) flat in uint vMat;
+layout(location = 2) in vec3 vLocal;
+layout(location = 3) in vec3 vModelN;
 layout(location = 4) in float vAO;
 layout(location = 5) flat in vec3 vUp;
-layout(location = 6) flat in uint vAxis;
 
 layout(push_constant) uniform PC {
     mat4 viewProj;
     vec4 sunDir;
     vec4 target;
-    vec4 params; // xy: viewport, w: sea level
+    vec4 params; // xy: viewport, z: level of detail, w: sea level
     vec4 camPos;
 } pc;
 
@@ -25,6 +24,7 @@ layout(early_fragment_tests) in;
 layout(location = 0) out vec4 outColor;
 
 #include "common.glsl"
+#include "structure_mats.glsl"
 #define AP_LUT
 #define AP_VIEWPORT pc.params.xy
 layout(set = 0, binding = 18) uniform sampler3D apIns;
@@ -51,16 +51,21 @@ const vec3 EMIT[14] = vec3[](
 const vec3 SKY = vec3(0.32, 0.45, 0.68) * 0.7;
 const vec3 BOUNCE = vec3(0.16, 0.13, 0.10) * 0.6;
 void main() {
-    uint m = min(vMat, 13u);
+    // Material of the voxel under the surface (the mesh is simplified across voxels).
+    ivec3 vox;
+    uint m = min(voxelUnder(vLocal, vModelN, uint(pc.params.z), vox), 13u);
     vec3 N = normalize(vNormal);
     vec3 up = normalize(vUp);
     vec3 V = normalize(-vRel);
     vec3 L = pc.sunDir.xyz;
     vec3 world = pc.camPos.xyz + vRel;
 
-    // The face's own voxel grid (rest corners), and the voxel it belongs to.
-    vec2 g = vRest;
-    vec3 cell = vec3(floor(g), float(vAxis) * 17.0);
+    // The finest voxel grid on the two axes across the surface's main direction, and
+    // the voxel the surface belongs to.
+    vec3 q = (vLocal - matBox.xyz) / matBox.w;
+    vec3 an = abs(vModelN);
+    vec2 g = an.x > an.y && an.x > an.z ? q.yz : an.y > an.z ? q.xz : q.xy;
+    vec3 cell = vec3(vox);
     // Panel seams along the voxel grid, faded out before they alias.
     vec2 fw = fwidth(g);
     vec2 e = abs(fract(g + 0.5) - 0.5);

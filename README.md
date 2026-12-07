@@ -31,8 +31,11 @@ textures, de modèles 3D ni d'ombres portées.
 | R / Retour arrière | réinitialiser le coin / tous les coins |
 | `+` / `-` | seuil LOD · F12 : capture `.ppm` |
 | V | visibilité : normale (30 km) · brumeuse (10 km) · brume (2,5 km) · très claire (80 km) |
+| G | debug : arêtes des polygones des tours (superposées · seules · off) |
+| H | debug : en haut à gauche, bâtiments à l'écran et poids de leur géométrie (chacun à son niveau de détail) |
+| N | simulation du téléchargement des bâtiments, chaque fois à zéro : par paliers · direct au niveau voulu · arrêt (`src/stream.rs`) |
 
-Options : `--preset N`, `--pitch DEG` (lever le regard après le preset), `--haze N` (visibilité, 0 à 3), `--screenshot fichier.ppm`, `--demo-edits`, `--bench N` (`--still` : caméra immobile). Variables : `NO_VSYNC=1` (mesure sans vsync), `LOD_DEBUG=1`.
+Options : `--preset N`, `--pitch DEG` (lever le regard après le preset), `--haze N` (visibilité, 0 à 3), `--screenshot fichier.ppm`, `--demo-edits`, `--wire N` (arêtes des tours, 1 ou 2), `--net` / `--net-mbps M` / `--net-direct` (téléchargement simulé dès le départ, 125 Mbit/s par défaut, direct au niveau voulu), `--bench N` (`--still` : caméra immobile). Variables : `NO_VSYNC=1` (mesure sans vsync), `LOD_DEBUG=1`.
 
 ## Relief (`terrain.rs`)
 
@@ -128,14 +131,19 @@ la face) ; l'occlusion ambiante vient du champ de distance.
   courbes, halo torique à lampes et rayons, coupole-lanterne vitrée, aiguille conique à
   disques et balise.
 - **Maillage** : chaque face visible d'un voxel donne un quad aux coins déformés ; les faces
-  restées sur la grille (planes, non déplacées ou décalées d'un bloc, même matériau et même
-  occlusion) sont fusionnées en rectangles (greedy). Sommet de 16 octets : position
-  déformée (1/32 de voxel), normale octaédrique, position de repos sur la face (coutures des
-  panneaux), direction de face, matériau, occlusion. **8 niveaux de détail** (voxels de 50 cm
-  à 64 m), chacun voxelisé depuis la forme, donc lisse lui aussi ; à partir du niveau 1 le
-  matériau est tiré en un point haché du voxel, si bien qu'une façade garde de loin sa
-  proportion de fenêtres allumées. 763 000 triangles au niveau 0, 72 au niveau 7 ; tout est
-  construit en ~1 s au démarrage.
+  restées sur la grille (planes, non déplacées ou décalées d'un bloc, même occlusion) sont
+  fusionnées en rectangles (greedy). Puis chaque niveau est **simplifié** (meshoptimizer :
+  sommets soudés, arêtes effondrées tant que la surface bouge de moins de 0,08 voxel du
+  niveau) : les points alignés, les pans plats ou réglés et les pentes en marches de voxels
+  tombent ; les arêtes vives restent des coutures. Sommet de 12 octets : position déformée
+  (1/32 de voxel), normale octaédrique, occlusion. Les **matériaux restent dans les
+  voxels** (un seul tampon pour les 8 niveaux, 22 Mo) : le fragment shader lit le premier voxel plein
+  sous la surface, si bien que le maillage n'est pas coupé à chaque changement de matériau.
+  **8 niveaux de détail** (voxels de 50 cm à 64 m), chacun voxelisé depuis la forme, donc
+  lisse lui aussi ; à partir du niveau 1 le matériau est tiré en un point haché du voxel,
+  si bien qu'une façade garde de loin sa proportion de fenêtres allumées. 241 000 triangles
+  au niveau 0 (763 000 avant simplification), 72 au niveau 7 ; tout est construit en ~2 s
+  au démarrage.
 - **Ville** : chaque face du cube est découpée en cellules de 250 m (1000 voxels) ; une
   cellule porte au plus une tour, décalée et orientée par hachage (≥ 125 m entre voisines,
   coutures comprises), 6 % de cellules vides. Une tour n'est posée que si le sol sous son
