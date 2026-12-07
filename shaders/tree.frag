@@ -26,9 +26,18 @@ layout(set = 0, binding = 7) uniform sampler2DArray bbAlbedo;
 layout(set = 0, binding = 8) uniform sampler2DArray bbNormal;
 layout(set = 0, binding = 9) uniform sampler2DArray bbOrs;
 
+// Drawn after the depth prepass (depth EQUAL, no writes): only the visible surface
+// is shaded, tested before the shader runs.
+layout(early_fragment_tests) in;
+
 layout(location = 0) out vec4 outColor;
 
 #include "common.glsl"
+#define AP_LUT
+#define AP_VIEWPORT pc.params.xy
+layout(set = 0, binding = 18) uniform sampler3D apIns;
+layout(set = 0, binding = 19) uniform sampler3D apTr;
+#include "ap.glsl"
 #include "atmosphere.glsl"
 
 #include "shadow.glsl"

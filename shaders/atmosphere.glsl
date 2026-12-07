@@ -122,11 +122,12 @@ float ign(vec2 px) { // interleaved gradient noise: march jitter, dithering
 
 // Light scattered toward the camera along c + v t, t in [0, tMax], and the
 // transmittance of that segment. n: number of samples, jitter in [0, 1).
-void atmosphere(Atmo at, vec3 c, vec3 v, float tMax, vec3 l, int n, float jitter, out vec3 inscatter, out vec3 transmit) {
+// Same over the part [tMin, tMax] of the ray only.
+void atmosphereRange(Atmo at, vec3 c, vec3 v, float tMin, float tMax, vec3 l, int n, float jitter, out vec3 inscatter, out vec3 transmit) {
     inscatter = vec3(0.0);
     transmit = vec3(1.0);
     vec2 ts = raySphere(c, v, at.R + at.top);
-    float t0 = max(ts.x, 0.0), t1 = min(ts.y, tMax);
+    float t0 = max(ts.x, tMin), t1 = min(ts.y, tMax);
     if (t1 <= t0) return;
     vec3 a = c + v * t0;
     // Densest point of the segment: samples are packed quadratically toward it.
@@ -164,6 +165,9 @@ void atmosphere(Atmo at, vec3 c, vec3 v, float tMax, vec3 l, int n, float jitter
     inscatter = PI * SUN_SPACE * (single + multi);
     transmit = segTransmittance(at, a, c + v * t1);
 }
+void atmosphere(Atmo at, vec3 c, vec3 v, float tMax, vec3 l, int n, float jitter, out vec3 inscatter, out vec3 transmit) {
+    atmosphereRange(at, c, v, 0.0, tMax, l, n, jitter, inscatter, transmit);
+}
 
 // Sky radiance seen from p (planet frame) along v (ray stops at the sea-level sphere).
 vec3 skyRadiance(Atmo at, vec3 p, vec3 v, vec3 l, int n, float jitter) {
@@ -184,6 +188,40 @@ vec3 sunAt(int planet, vec3 world, vec3 l) {
 // `planet` at camera-relative offset rel: the point's own atmosphere first, then the
 // other planet's (the camera's, when looking from one planet to the other). A ray
 // that misses an atmosphere costs one sphere test.
+#ifdef AP_LUT
+// With the aerial-perspective volume (ap.glsl, computed once per frame by ap.comp):
+// the air from the camera up to the last slice in front of the point comes from the
+// volume, only the short rest of the ray (< 1/12 of it) is marched here, from the
+// point's exact position. Both planets' air are in both parts. Result: what lies at
+// distance dist along v is seen as col * tr + ins.
+// uv: screen position (0..1) of the ray.
+void aerialParts(vec3 cw, vec3 v, float dist, int planet, vec3 l, float jitter, vec2 uv, out vec3 ins, out vec3 tr) {
+    float k = apSliceBelow(dist);
+    float tk = apDist(k);
+    ins = vec3(0.0);
+    tr = vec3(1.0);
+    for (int i = 0; i < 2; i++) {
+        Atmo a = atmoOf(i == 0 ? planet : 1 - planet);
+        vec3 insS, trS;
+        atmosphereRange(a, cw - a.center, v, tk, dist, l, AP_TAIL_SAMPLES, jitter, insS, trS);
+        ins = ins * trS + insS;
+        tr *= trS;
+    }
+    vec3 uvw = vec3(uv, (k + 0.5) / float(AP_D));
+    vec3 trP = texture(apTr, uvw).rgb;
+    ins = ins * trP + texture(apIns, uvw).rgb;
+    tr *= trP;
+}
+#ifndef AP_COMPUTE // no gl_FragCoord in compute shaders: aerialParts with an explicit uv
+vec3 aerial(vec3 col, vec3 cw, vec3 rel, int planet, vec3 l, float jitter) {
+    float dist = length(rel);
+    if (dist <= 30.0) return col;
+    vec3 ins, tr;
+    aerialParts(cw, rel / dist, dist, planet, l, jitter, gl_FragCoord.xy / AP_VIEWPORT, ins, tr);
+    return col * tr + ins;
+}
+#endif
+#else
 vec3 aerial(vec3 col, vec3 cw, vec3 rel, int planet, vec3 l, float jitter) {
     float dist = length(rel);
     if (dist <= 30.0) return col;
@@ -197,3 +235,4 @@ vec3 aerial(vec3 col, vec3 cw, vec3 rel, int planet, vec3 l, float jitter) {
     }
     return col;
 }
+#endif

@@ -51,6 +51,9 @@ vec3 octDecode(vec2 e) {
     return normalize(v);
 }
 
+// Same depth bit for bit in the depth prepass and the shading pass (depth EQUAL).
+invariant gl_Position;
+
 void main() {
     Tile t = tiles[gl_InstanceIndex];
     int local = gl_VertexIndex - t.originFaceBase.w;

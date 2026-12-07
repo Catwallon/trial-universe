@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{DeviceEvent, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
@@ -47,10 +47,12 @@ struct Args {
     haze: usize,
     /// Solar time at the start camera (h).
     sun_hour: f64,
+    /// Window size in physical pixels (default: 1600×900 logical).
+    size: Option<(u32, u32)>,
 }
 
 fn parse_args() -> Args {
-    let mut a = Args { preset: 1, screenshot: None, max_frames: 600, demo_edits: false, bench: 0, still: false, clouds: 0.0, pitch: 0.0, haze: 0, sun_hour: 14.5 };
+    let mut a = Args { preset: 1, screenshot: None, max_frames: 600, demo_edits: false, bench: 0, still: false, clouds: 0.0, pitch: 0.0, haze: 0, sun_hour: 14.5, size: None };
     let mut it = std::env::args().skip(1);
     while let Some(s) = it.next() {
         match s.as_str() {
@@ -63,6 +65,12 @@ fn parse_args() -> Args {
             "--haze" => a.haze = it.next().and_then(|v| v.parse().ok()).unwrap_or(0) % haze::CONDITIONS.len(),
             "--demo-edits" => a.demo_edits = true,
             "--sun-hour" => a.sun_hour = it.next().and_then(|v| v.parse().ok()).unwrap_or(14.5),
+            "--size" => {
+                a.size = it.next().and_then(|v| {
+                    let (w, h) = v.split_once('x')?;
+                    Some((w.parse().ok()?, h.parse().ok()?))
+                })
+            }
             "--max-frames" => a.max_frames = it.next().and_then(|v| v.parse().ok()).unwrap_or(600),
             _ => eprintln!("unknown argument: {s}"),
         }
@@ -102,6 +110,8 @@ struct App {
     haze: usize,
     sun: sun::Sun,
     shadow_lists: [Vec<u32>; shadow::CASCADES],
+    shadow_cache: shadow::ShadowCache,
+    shadow_planet: usize,
     last: Instant,
     title_t: f64,
     frames_since_title: u32,
@@ -120,6 +130,9 @@ struct App {
     rock_buckets: Vec<rocks::Bucket>,
     lod_us: f64,
     bench_start: Instant,
+    frame_ms: Vec<f64>,
+    gpu_frame_ms: Vec<f64>,
+    gpu_mhz: Vec<f64>,
     /// Clock of the sea animation.
     start: Instant,
 }
@@ -233,7 +246,8 @@ impl App {
 
     fn redraw(&mut self, el: &ActiveEventLoop) {
         let now = Instant::now();
-        let dt = (now - self.last).as_secs_f64().min(0.1);
+        let raw_dt = (now - self.last).as_secs_f64();
+        let dt = raw_dt.min(0.1);
         self.last = now;
         self.frame += 1;
 
@@ -274,7 +288,7 @@ impl App {
         let sun_d = self.sun.dir();
         let here = self.cam.planet;
         let sun = sun_d.as_vec3();
-        let cascades = shadow::Cascades::new(
+        let ideal = shadow::Cascades::new(
             &shadow::ViewParams {
                 pos: self.cam.local(),
                 fwd: self.cam.fwd(),
@@ -284,6 +298,14 @@ impl App {
             },
             sun_d,
         );
+        // Cached cascades: only those due are rendered this frame (`refresh` bits).
+        if here != self.shadow_planet || !self.shadows {
+            self.shadow_cache.clear();
+            self.shadow_planet = here;
+        }
+        let generation = self.trees.as_ref().map_or(0, |t| t.generation) + self.rocks.as_ref().map_or(0, |r| r.generation);
+        let (cascades, refresh) = self.shadow_cache.update(&ideal, self.cam.local(), self.cam.fwd(), sun_d, generation);
+        let refresh = if self.shadows { refresh } else { (1 << shadow::CASCADES) - 1 };
         // Each planet's LOD works in its own frame (camera relative to its centre); only
         // the camera's planet keeps off-screen tiles as shadow casters.
         let view_of = |p: usize| View {
@@ -335,8 +357,43 @@ impl App {
         let lod = &self.lods[here];
         let view = view_of(planets::EARTH);
         self.lod_us += t0.elapsed().as_secs_f64() * 1e6;
+        if self.args.bench > 0 {
+            self.frame_ms.push(raw_dt * 1e3);
+            if self.frame == self.args.bench / 4 {
+                // Steady state only: drop the start-up (streaming) frames.
+                gpu.gpu_ms = [0.0; 13];
+                gpu.gpu_frames = 0;
+            }
+            if self.frame > self.args.bench / 4 {
+                self.gpu_frame_ms.push(gpu.gpu_last_ms);
+                // GPU clock (Intel xe sysfs), to compare runs at different power states.
+                if let Ok(f) = std::fs::read_to_string("/sys/class/drm/card0/device/tile0/gt0/freq0/act_freq") {
+                    self.gpu_mhz.push(f.trim().parse().unwrap_or(0.0));
+                }
+            }
+        }
         if self.args.bench > 0 && self.frame == self.args.bench {
             let secs = (now - self.bench_start).as_secs_f64();
+            // Skip the first frames (streaming in from nothing).
+            let mut ft: Vec<f64> = self.frame_ms[self.frame_ms.len() / 4..].to_vec();
+            ft.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let pct = |q: f64| ft[((ft.len() - 1) as f64 * q) as usize];
+            let g = gpu.gpu_frames.max(1) as f64;
+            let mut gt = self.gpu_frame_ms.clone();
+            gt.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let gp = |q: f64| gt[((gt.len() - 1) as f64 * q) as usize];
+            let mhz = self.gpu_mhz.iter().filter(|&&f| f > 0.0).sum::<f64>() / self.gpu_mhz.iter().filter(|&&f| f > 0.0).count().max(1) as f64;
+            println!("GPU frame ms: median {:.2} | p95 {:.2} | p99 {:.2} | max {:.2} | {:.0} MHz", gp(0.5), gp(0.95), gp(0.99), gp(1.0), mhz);
+            println!(
+                "frame ms (last 3/4): median {:.2} | p95 {:.2} | p99 {:.2} | max {:.2} | GPU ms {:.2}: {}",
+                pct(0.5),
+                pct(0.95),
+                pct(0.99),
+                pct(1.0),
+                gpu.gpu_ms[..8].iter().sum::<f64>() / g,
+                gpu::PASS_NAMES.iter().zip(gpu.gpu_ms.iter()).map(|(n, t)| format!("{n} {:.2}", t / g)).collect::<Vec<_>>().join(" ")
+                    + &format!(" [ap {:.2} c0 {:.2} c1 {:.2} c2 {:.2} c3 {:.2}]", gpu.gpu_ms[8] / g, gpu.gpu_ms[9] / g, gpu.gpu_ms[10] / g, gpu.gpu_ms[11] / g, gpu.gpu_ms[12] / g),
+            );
             println!(
                 "bench: {} frames in {:.2}s = {:.0} fps | LOD+cull CPU {:.0} µs/frame | last frame: {} tiles, alt {}",
                 self.frame,
@@ -346,13 +403,21 @@ impl App {
                 lod.stats.drawn,
                 fmt_len(self.cam.altitude())
             );
+            if std::env::var_os("SHADOW_STATS").is_some() {
+                for c in 0..shadow::CASCADES {
+                    let tr: u32 = self.tree_buckets.iter().map(|b| b.cascade[c]).sum();
+                    let tl: Vec<u32> = (0..4).map(|l| self.tree_buckets.iter().filter(|b| b.lod == l).map(|b| b.cascade[c]).sum()).collect();
+                    let ro: u32 = self.rock_buckets.iter().map(|b| b.cascade[c]).sum();
+                    println!("cascade {c}: r {:.0} m | tiles {} | trees {tr} by lod {tl:?} | rocks {ro}", cascades.c[c].radius, self.shadow_lists[c].len());
+                }
+            }
             el.exit();
         }
         // Shadow casters per cascade: every drawn tile (on screen or not) whose bounding
         // sphere reaches the cascade's box.
         for (c, list) in self.shadow_lists.iter_mut().enumerate() {
             list.clear();
-            if self.shadows {
+            if self.shadows && refresh & (1 << c) != 0 {
                 for (i, (_, (center, r), _)) in lod.drawn.iter().enumerate() {
                     if cascades.covers(c, *center - self.cam.local(), *r) {
                         list.push(index[here][i]);
@@ -363,17 +428,21 @@ impl App {
         let n = gpu.upload(&self.draws, &self.slots, &self.water, (n_coarse, n_screen), &self.shadow_lists);
         // Trees and rocks grow on Earth only (Earth frame = world frame).
         let earth = &self.lods[planets::EARTH];
-        gpu.upload_shadows(&cascades.ubo(self.shadows, &haze::CONDITIONS[self.haze]));
+        gpu.upload_shadows(&cascades.ubo(self.shadows, &haze::CONDITIONS[self.haze]), refresh);
+        // Bit mask of the cascades a caster (camera-relative bounding sphere) lands in.
+        let casts = |center: DVec3, r: f64| -> u8 {
+            (0..shadow::CASCADES).filter(|&c| refresh & (1 << c) != 0 && cascades.covers(c, center, r)).fold(0, |m, c| m | (1 << c))
+        };
         if let Some(t) = &mut self.trees {
             let reach = if self.shadows { cascades.reach } else { [-1.0; shadow::CASCADES] };
             let reach = if here == planets::EARTH { reach } else { [-1.0; shadow::CASCADES] };
-            t.update(&view, &earth.drawn, earth.sea_level, &reach, &mut self.tree_inst, &mut self.tree_buckets);
+            t.update(&view, &earth.drawn, earth.sea_level, &reach, casts, &cascades.c.map(|c| 2.0 * c.radius / shadow::MAP_SIZE as f64), &mut self.tree_inst, &mut self.tree_buckets);
             gpu.upload_tree_instances(&self.tree_inst, &self.tree_buckets);
         }
         if let Some(r) = &mut self.rocks {
             let reach = if self.shadows { cascades.reach } else { [-1.0; shadow::CASCADES] };
             let reach = if here == planets::EARTH { reach } else { [-1.0; shadow::CASCADES] };
-            r.update(&view, &earth.drawn, earth.sea_level, &reach, &mut self.rock_inst, &mut self.rock_buckets);
+            r.update(&view, &earth.drawn, earth.sea_level, &reach, casts, &mut self.rock_inst, &mut self.rock_buckets);
             gpu.upload_rock_instances(&self.rock_inst, &self.rock_buckets);
         }
 
@@ -389,7 +458,13 @@ impl App {
         };
         let push = Push {
             view_proj: self.cam.view_proj(w as f32 / h as f32).to_cols_array_2d(),
-            sun_dir: [sun.x, sun.y, sun.z, self.start.elapsed().as_secs_f32()], // w: time (waves)
+            sun_dir: [
+                sun.x,
+                sun.y,
+                sun.z,
+                // w: time (waves, wind), frozen for screenshots (reproducible).
+                if self.args.screenshot.is_some() { 10.0 } else { self.start.elapsed().as_secs_f32() },
+            ],
             target,
             params: [w as f32, h as f32, 0.0, self.lods[planets::EARTH].sea_level as f32],
             cam_pos: [self.cam.pos.x as f32, self.cam.pos.y as f32, self.cam.pos.z as f32, RADIUS as f32],
@@ -404,6 +479,7 @@ impl App {
             sun: [sun.x, sun.y, sun.z, self.args.clouds],
             params: [w as f32, h as f32, RADIUS as f32, self.lods[planets::EARTH].sea_level as f32],
             haze: haze::CONDITIONS[self.haze].ubo(),
+            temporal: [0.0; 4],
         };
 
         // Headless-ish capture mode: wait for streaming to settle, then shoot and quit.
@@ -413,7 +489,8 @@ impl App {
                 && self.rocks.as_ref().is_none_or(|r| r.stats.missing == 0);
             let idle = self.lods.iter().all(|l| l.idle());
             self.idle_frames = if idle && trees_ready { self.idle_frames + 1 } else { 0 };
-            if self.idle_frames > 5 || self.frame >= self.args.max_frames {
+            // (24 frames at least: the clouds' 1-in-16 march has visited every pixel.)
+            if (self.idle_frames > 5 && self.frame >= 24) || self.frame >= self.args.max_frames {
                 shot = Some(p.clone());
             }
         } else if self.want_shot {
@@ -478,8 +555,11 @@ impl ApplicationHandler for App {
             return;
         }
         let window = Arc::new(
-            el.create_window(Window::default_attributes().with_title("Planète voxel").with_inner_size(LogicalSize::new(1600, 900)))
-                .unwrap(),
+            el.create_window(match self.args.size {
+                Some((w, h)) => Window::default_attributes().with_title("Planète voxel").with_inner_size(PhysicalSize::new(w, h)),
+                None => Window::default_attributes().with_title("Planète voxel").with_inner_size(LogicalSize::new(1600, 900)),
+            })
+            .unwrap(),
         );
         let t0 = Instant::now();
         let mats = materials::load(&materials::default_dir());
@@ -656,6 +736,8 @@ fn main() {
         haze: weather,
         sun,
         shadow_lists: Default::default(),
+        shadow_cache: Default::default(),
+        shadow_planet: usize::MAX,
         last: Instant::now(),
         title_t: 0.0,
         frames_since_title: 0,
@@ -674,6 +756,9 @@ fn main() {
         rock_buckets: Vec::new(),
         lod_us: 0.0,
         bench_start: Instant::now(),
+        frame_ms: vec![],
+        gpu_frame_ms: vec![],
+        gpu_mhz: vec![],
         start: Instant::now(),
     };
     el.run_app(&mut app).unwrap();

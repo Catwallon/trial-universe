@@ -34,6 +34,9 @@ vec3 octDecode(vec2 e) {
     return normalize(v);
 }
 
+// Same depth bit for bit in the depth prepass and the shading pass (depth EQUAL).
+invariant gl_Position;
+
 void main() {
     vRel = iPosScale.xyz + rotate(iQuat, inPos * iPosScale.w);
     vNormal = rotate(iQuat, octDecode(inNormalOct));

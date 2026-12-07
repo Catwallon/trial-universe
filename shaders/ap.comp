@@ -1,0 +1,102 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Aerial-perspective volume (see ap.glsl): one invocation per screen direction marches
+// the ray through both planets' air (Earth, Mars), storing the in-scattered light and
+// the transmittance at every slice. Same physics as atmosphere() in atmosphere.glsl
+// (single scattering + its multiple-scattering term), integrated with fine steps
+// and exact exponential extinction per step. Below the ground (only rays that pass
+// through relief before their slice) the air is held at its ground density.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform writeonly image3D apInsOut;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image3D apTrOut;
+
+layout(push_constant) uniform PC {
+    vec4 right;  // xyz camera right, w tan(half fov x)
+    vec4 up;     // xyz camera up, w tan(half fov y)
+    vec4 fwd;    // xyz camera forward
+    vec4 camPos; // xyz world (Earth frame)
+    vec4 sun;    // xyz sun direction
+    vec4 params;
+    vec4 haze;   // x aerosol extinction at sea level (1/m), y its scale height (m)
+} pc;
+
+#define HAZE pc.haze
+#include "common.glsl"
+#include "atmosphere.glsl"
+#include "ap.glsl"
+
+const int SUB = 2; // steps per slice (the dense air near the point is in the exact tail)
+
+// Scattering sources (radiance per metre, before the sun's PI * SUN_SPACE) and
+// extinction at p (planet frame) for atmosphere `at`.
+void sources(Atmo at, vec3 p, vec3 l, float mu, out vec3 src, out vec3 sigma) {
+    float r = length(p);
+    float h = max(r - at.R, 0.0);
+    if (h >= at.top) {
+        src = vec3(0.0);
+        sigma = vec3(0.0);
+        return;
+    }
+    float rhoR = exp(-h / at.hR), rhoM = exp(-h / at.hM);
+    sigma = (at.bR + at.bO) * rhoR + at.bME * rhoM;
+    vec3 ps = r < at.R ? p * (at.R / r) : p; // under the ground: lit as at the ground
+    float rs = max(r, at.R);
+    vec3 sunT = sunTransmittance(at, ps, l);
+    vec3 single = (at.bR * rhoR * phaseRayleigh(mu) + at.bMS * rhoM * phaseMie(mu, at.g)) * sunT;
+    float muS = dot(ps, l) / rs;
+    float muH = -sqrt(max(1.0 - at.R * at.R / (rs * rs), 0.0));
+    float soft = smoothstep(muH - 0.25, muH + 0.15, muS);
+    vec3 ms = (at.bR * rhoR + at.bMS * rhoM) * (at.msk / (4.0 * PI)) * soft
+            * exp(-extinction(at, airLen(at, ps, normalize(ps + l * rs))));
+    src = single + ms;
+}
+
+void main() {
+    ivec3 size = imageSize(apInsOut);
+    ivec2 c = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(c, size.xy))) return;
+    vec2 ndc = (vec2(c) + 0.5) / vec2(size.xy) * 2.0 - 1.0;
+    vec3 v = normalize(pc.fwd.xyz + pc.right.xyz * (ndc.x * pc.right.w) - pc.up.xyz * (ndc.y * pc.up.w));
+    vec3 l = normalize(pc.sun.xyz);
+    float mu = dot(v, l);
+    vec3 cw = pc.camPos.xyz;
+
+    // Each atmosphere's span along the ray: no work outside.
+    Atmo atm[2] = Atmo[2](EARTH_ATMO, MARS_ATMO);
+    vec2 span[2];
+    for (int a = 0; a < 2; a++) {
+        vec2 ts = raySphere(cw - atm[a].center, v, atm[a].R + atm[a].top);
+        span[a] = vec2(max(ts.x, 0.0), ts.y);
+    }
+
+    vec3 ins = vec3(0.0), T = vec3(1.0);
+    imageStore(apInsOut, ivec3(c, 0), vec4(0.0));
+    imageStore(apTrOut, ivec3(c, 0), vec4(1.0));
+    float tPrev = 0.0;
+    for (int k = 1; k < AP_D; k++) {
+        float tk = apDist(float(k));
+        for (int s = 0; s < SUB; s++) {
+            float ta = mix(tPrev, tk, float(s) / float(SUB));
+            float tb = mix(tPrev, tk, float(s + 1) / float(SUB));
+            float tm = 0.5 * (ta + tb), dt = tb - ta;
+            vec3 src = vec3(0.0), sigma = vec3(0.0);
+            for (int a = 0; a < 2; a++) {
+                if (tb < span[a].x || ta > span[a].y) continue;
+                vec3 sa, ea;
+                sources(atm[a], cw - atm[a].center + v * tm, l, mu, sa, ea);
+                src += sa;
+                sigma += ea;
+            }
+            // Exact integral of a constant source through constant extinction over dt.
+            vec3 od = sigma * dt;
+            vec3 Ts = exp(-od);
+            vec3 f = mix((1.0 - Ts) / max(sigma, vec3(1e-30)), dt * (1.0 - 0.5 * od), lessThan(od, vec3(1e-3)));
+            ins += T * src * f;
+            T *= Ts;
+        }
+        tPrev = tk;
+        imageStore(apInsOut, ivec3(c, k), vec4(PI * SUN_SPACE * ins, 0.0));
+        imageStore(apTrOut, ivec3(c, k), vec4(T, 0.0));
+    }
+}

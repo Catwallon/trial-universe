@@ -29,9 +29,18 @@ layout(set = 0, binding = 1) uniform sampler2DArray texAlbedo;
 layout(set = 0, binding = 2) uniform sampler2DArray texNormal;
 layout(set = 0, binding = 3) uniform sampler2DArray texOrh; // AO, roughness, height
 
+// Drawn after the depth prepass (depth EQUAL, no writes): only the visible surface
+// is shaded, tested before the shader runs.
+layout(early_fragment_tests) in;
+
 layout(location = 0) out vec4 outColor;
 
 #include "common.glsl"
+#define AP_LUT
+#define AP_VIEWPORT pc.params.xy
+layout(set = 0, binding = 18) uniform sampler3D apIns;
+layout(set = 0, binding = 19) uniform sampler3D apTr;
+#include "ap.glsl"
 #include "atmosphere.glsl"
 #include "shadow.glsl"
 #include "water.glsl"
@@ -160,7 +169,8 @@ void main() {
     float daylight = smoothstep(-0.12, 0.25, dot(up, L));
     // Sun shadows (relief, trees), looked up on the undisplaced surface: the shadow
     // map holds the plain tiles, the finer relief is the height-map march above.
-    shadow *= sunShadow(vRel - N * vDisp, N, L, gl_FragCoord.xy);
+    // (Only where direct sunlight arrives: the shadow multiplies nothing else.)
+    if (ndl > 0.0 && max(sun.r, max(sun.g, sun.b)) > 0.0) shadow *= sunShadow(vRel - N * vDisp, N, L, gl_FragCoord.xy);
     // Canopy: under forests (they grow on grass) the trees above hide part of the sky
     // (their direct shadows are in the shadow maps).
     float under = vForest * w[GRASS] * (1.0 - smoothstep(900.0, 1500.0, dist));

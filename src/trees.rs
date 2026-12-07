@@ -31,7 +31,7 @@ pub const CELL_LEVEL: u8 = 2; // 32 m
 pub const MAX_DIST: f64 = 1500.0;
 /// LOD switch distances (m) for a 16 m tree; scaled by each tree's height.
 const LOD_DIST: [f64; 3] = [15.0, 35.0, 80.0];
-pub const MAX_INSTANCES: usize = 1 << 17;
+pub const MAX_INSTANCES: usize = 1 << 19; // on-screen instances + their copies per shadow cascade
 pub const LODS: usize = 4;
 
 #[repr(C)]
@@ -336,8 +336,13 @@ pub struct Trees {
     in_flight: usize,
     sea: f64,
     frame: u64,
-    /// Per (species, LOD, shadow only): (first cascade reached, instance).
-    lists: Vec<Vec<(u8, TreeInstance)>>,
+    /// Per (species, LOD, shadow only): (cascades reached: bit mask, LOD drawn in each
+    /// cascade: 2 bits per cascade, instance).
+    lists: Vec<Vec<(u8, u8, TreeInstance)>>,
+    /// Cells received so far (shadow maps drawn before a change miss its trees).
+    pub generation: u64,
+    /// Scratch: one cascade's casters of one species, per LOD.
+    by_lod: [Vec<TreeInstance>; LODS],
     pub stats: Stats,
 }
 
@@ -393,6 +398,8 @@ impl Trees {
             sea: f64::NAN,
             frame: 0,
             lists: vec![Vec::new(); species.len() * LODS * 2],
+            by_lod: Default::default(),
+            generation: 0,
             stats: Stats::default(),
         }
     }
@@ -478,13 +485,17 @@ pub fn visible_cells(
 
 impl Trees {
     /// Fill `out` with this frame's instances grouped in `buckets`. `reach[i]`: trees
-    /// farther than this from the camera cannot shadow cascade i.
+    /// farther than this from the camera cannot shadow cascade i; `casts(center,
+    /// radius)`: bit mask of the cascades a caster with this camera-relative bounding
+    /// sphere lands in.
     pub fn update(
         &mut self,
         v: &View,
         tiles: &[(TileKey, (DVec3, f64), bool)],
         sea: f64,
         reach: &[f64; CASCADES],
+        casts: impl Fn(DVec3, f64) -> u8,
+        texel: &[f64; CASCADES],
         out: &mut Vec<TreeInstance>,
         buckets: &mut Vec<Bucket>,
     ) {
@@ -496,6 +507,7 @@ impl Trees {
         }
         while let Ok((key, s, trees)) = self.done_rx.try_recv() {
             self.in_flight -= 1;
+            self.generation += 1;
             if let Some(c) = self.cells.get_mut(&key) {
                 c.pending = false;
                 if s == self.sea {
@@ -505,6 +517,12 @@ impl Trees {
         }
 
         let mut cells = visible_cells(v, tiles, MAX_DIST, 35.0, TREE_SWEEP);
+        // Shadow maps are seen at their texel size: a cascade draws each tree at the
+        // LOD the screen would use where a pixel is that big (the distance at which a
+        // pixel spans one texel), never finer than on screen. Billboards only where
+        // the screen uses them (a crossed card's shadow is not a tree's).
+        let pixel = 2.0 * v.tan_half_fov_y / v.viewport_h; // rad per pixel
+        let eq_dist: Vec<f64> = texel.iter().map(|t| t / pixel).collect();
         cells.sort_unstable_by(|a, b| a.1.total_cmp(&b.1)); // nearest first
         for l in &mut self.lists {
             l.clear();
@@ -539,39 +557,82 @@ impl Trees {
                 } else {
                     continue;
                 };
-                let ring = reach.iter().position(|&r| d <= r).unwrap_or(CASCADES) as u8;
-                if !screen && ring as usize == CASCADES {
+                // Cascades it shadows: within reach, and its bounding sphere (trunk base
+                // to crown top) in the cascade's box.
+                let mut mask = 0u8;
+                if d <= reach[CASCADES - 1] {
+                    let h = self.heights[t.species as usize] as f64 * t.scale as f64;
+                    let center = rel + t.pos.normalize() * (h * 0.5);
+                    mask = casts(center, h * 0.6);
+                    for (c, &r) in reach.iter().enumerate() {
+                        if d > r {
+                            mask &= !(1 << c);
+                        }
+                    }
+                }
+                if !screen && mask == 0 {
                     continue;
                 }
                 trees += screen as usize;
+                let mut slods = 0u8;
+                for (c, &e) in eq_dist.iter().enumerate() {
+                    let tl = if e < LOD_DIST[0] * size {
+                        0
+                    } else if e < LOD_DIST[1] * size {
+                        1
+                    } else {
+                        2
+                    };
+                    slods |= (lod.max(tl) as u8) << (2 * c);
+                }
                 let inst = TreeInstance { pos_scale: [rel.x as f32, rel.y as f32, rel.z as f32, t.scale], quat: t.quat };
-                self.lists[(t.species as usize * LODS + lod) * 2 + !screen as usize].push((ring, inst));
+                self.lists[(t.species as usize * LODS + lod) * 2 + !screen as usize].push((mask, slods, inst));
             }
         }
 
+        // On-screen instances once; then, per cascade, the casters that land in it
+        // (each cascade draws only its own list, not every tree within its reach).
         out.clear();
         buckets.clear();
-        for (i, l) in self.lists.iter_mut().enumerate() {
-            let room = MAX_INSTANCES - out.len();
-            if l.is_empty() || room == 0 {
+        let nsl = self.lists.len() / 2;
+        for sl in 0..nsl {
+            let l = &self.lists[sl * 2];
+            let n = l.len().min(MAX_INSTANCES - out.len());
+            if n == 0 {
                 continue;
             }
-            l.sort_unstable_by_key(|e| e.0);
-            let n = l.len().min(room);
-            let mut cascade = [0u32; CASCADES];
-            for (c, count) in cascade.iter_mut().enumerate() {
-                *count = l[..n].partition_point(|e| e.0 as usize <= c) as u32;
-            }
-            let (sl, screen) = (i / 2, i % 2 == 0);
             buckets.push(Bucket {
                 species: (sl / LODS) as u8,
                 lod: (sl % LODS) as u8,
                 first: out.len() as u32,
                 count: n as u32,
-                screen,
-                cascade,
+                screen: true,
+                cascade: [0; CASCADES],
             });
-            out.extend(l[..n].iter().map(|e| e.1));
+            out.extend(l[..n].iter().map(|e| e.2));
+        }
+        let nsp = nsl / LODS;
+        for c in 0..CASCADES {
+            for sp in 0..nsp {
+                for b in &mut self.by_lod {
+                    b.clear();
+                }
+                for l in &self.lists[sp * LODS * 2..(sp + 1) * LODS * 2] {
+                    for e in l.iter().filter(|e| e.0 & (1 << c) != 0) {
+                        self.by_lod[((e.1 >> (2 * c)) & 3) as usize].push(e.2);
+                    }
+                }
+                for (lod, b) in self.by_lod.iter().enumerate() {
+                    let n = b.len().min(MAX_INSTANCES - out.len());
+                    if n == 0 {
+                        continue;
+                    }
+                    let mut cascade = [0; CASCADES];
+                    cascade[c] = n as u32;
+                    buckets.push(Bucket { species: sp as u8, lod: lod as u8, first: out.len() as u32, count: n as u32, screen: false, cascade });
+                    out.extend_from_slice(&b[..n]);
+                }
+            }
         }
 
         if frame % 60 == 0 {

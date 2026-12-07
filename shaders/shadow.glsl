@@ -11,6 +11,8 @@
 
 layout(set = 0, binding = 10) uniform sampler2DArrayShadow shadowCmp;
 layout(set = 0, binding = 11) uniform sampler2DArray shadowRaw;
+// Min / max depth pyramid per cascade (shadow_minmax.comp): level 0 = 4×4 texels.
+layout(set = 0, binding = 21) uniform sampler2DArray shadowMinMax;
 #include "frame.glsl"
 
 const float SUN_DIAMETER = 0.0093; // radians: penumbra width per metre of occluder distance
@@ -45,6 +47,32 @@ float cascadeShadow(int c, vec3 rel, vec3 N, vec3 L, float phi) {
     // Blocker search: occluders up to ~25 m above the receiver (larger penumbrae are
     // capped at 32 texels; at least 2 texels so the far cascades still filter).
     float searchUV = clamp(SUN_DIAMETER * 25.0 * uvPerM, 2.0 * texel, 32.0 * texel);
+
+    // The search footprint's depth range, from the pyramid (4 adjacent texels of the
+    // level whose texels span its diameter): if no texel in it can be a blocker the
+    // point is lit, if every texel is one it is in the umbra; either way exactly what
+    // the search below would conclude.
+    {
+        float fp = searchUV * sh.params.x + 1.0; // radius in map texels (+ nearest lookup)
+        int lv = clamp(int(ceil(log2(fp * 0.5))), 0, 9); // texel of level lv = 4 << lv map texels
+        float cell = float(4 << lv);
+        int n = 512 >> lv;
+        vec2 cp = uv * sh.params.x;
+        ivec2 a = ivec2(floor((cp - fp) / cell)), b = ivec2(floor((cp + fp) / cell));
+        bool inside = all(greaterThanEqual(a, ivec2(0))) && all(lessThan(b, ivec2(n)));
+        a = clamp(a, ivec2(0), ivec2(n - 1));
+        b = clamp(b, ivec2(0), ivec2(n - 1));
+        vec2 m0 = texelFetch(shadowMinMax, ivec3(a, c), lv).rg;
+        vec2 m1 = texelFetch(shadowMinMax, ivec3(b.x, a.y, c), lv).rg;
+        vec2 m2 = texelFetch(shadowMinMax, ivec3(a.x, b.y, c), lv).rg;
+        vec2 m3 = texelFetch(shadowMinMax, ivec3(b, c), lv).rg;
+        float dmin = min(min(m0.x, m1.x), min(m2.x, m3.x));
+        float dmax = max(max(m0.y, m1.y), max(m2.y, m3.y));
+        float zr = length(dz) * searchUV; // receiver plane over the footprint
+        if (dmin >= z + zr - bias) return 1.0;
+        if (inside && dmax < z - zr - bias) return 0.0;
+    }
+
     float sum = 0.0, count = 0.0;
     for (int i = 0; i < BLOCKER_TAPS; i++) {
         vec2 o = vogelDisk(i, BLOCKER_TAPS, phi) * searchUV;
@@ -55,6 +83,9 @@ float cascadeShadow(int c, vec3 rel, vec3 N, vec3 L, float phi) {
         }
     }
     if (count == 0.0) return 1.0;
+    // Every tap of the search is occluded: deep in the umbra, the filter would return
+    // (all but) 0 too.
+    if (count == float(BLOCKER_TAPS)) return 0.0;
     float occluder = max(z - sum / count, 0.0) * sh.depthRange[c]; // metres
     float radiusUV = clamp(occluder * SUN_DIAMETER * 0.5 * uvPerM, texel, searchUV);
 

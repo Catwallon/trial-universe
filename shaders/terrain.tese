@@ -40,6 +40,9 @@ layout(location = 10) out float vDisp; // displacement along vNormal: shadows us
 
 #include "common.glsl"
 
+// Same depth bit for bit in the depth prepass and the shading pass (depth EQUAL).
+invariant gl_Position;
+
 void main() {
     vec3 b = gl_TessCoord;
     vec3 rel = tRel[0] * b.x + tRel[1] * b.y + tRel[2] * b.z;

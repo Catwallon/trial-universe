@@ -1,0 +1,34 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// Sky radiance seen from just above the sea (Earth), tabulated once per frame for the
+// water's reflections: at a fixed altitude it only depends on the sun's height, the
+// view's height and the azimuth between them (sky_lut.glsl: mapping and lookup).
+// Same physics as skyRadiance() (atmosphere.glsl), more samples, no jitter.
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image3D skyOut;
+
+layout(push_constant) uniform PC {
+    vec4 right, up, fwd, camPos, sun;
+    vec4 params; // z planet radius (sea level), w sea level offset (m)
+    vec4 haze;   // x aerosol extinction at sea level (1/m), y its scale height (m)
+} pc;
+
+#define HAZE pc.haze
+#include "common.glsl"
+#include "atmosphere.glsl"
+#include "sky_lut.glsl"
+
+void main() {
+    ivec3 id = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(id, ivec3(SKY_LUT_SIZE)))) return;
+    vec3 u = vec3(id) / vec3(SKY_LUT_SIZE - 1);
+    float muS, muV, nu;
+    skyLutParams(u, muS, muV, nu);
+    // Local frame: up = +y, the view in the x-y plane, the sun at azimuth acos(nu).
+    vec3 v = vec3(sqrt(max(1.0 - muV * muV, 0.0)), muV, 0.0);
+    float sS = sqrt(max(1.0 - muS * muS, 0.0));
+    vec3 l = vec3(sS * nu, muS, sS * sqrt(max(1.0 - nu * nu, 0.0)));
+    vec3 p = vec3(0.0, pc.params.z + pc.params.w + 0.5, 0.0);
+    imageStore(skyOut, id, vec4(skyRadiance(EARTH_ATMO, p, v, l, 24, 0.5), 0.0));
+}

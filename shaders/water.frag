@@ -36,7 +36,15 @@ layout(set = 0, binding = 17) uniform sampler2D sceneDepth;
 layout(location = 0) out vec4 outColor;
 
 #include "common.glsl"
+#define AP_LUT
+#define AP_VIEWPORT pc.params.xy
+layout(set = 0, binding = 18) uniform sampler3D apIns;
+layout(set = 0, binding = 19) uniform sampler3D apTr;
+#include "ap.glsl"
 #include "atmosphere.glsl"
+layout(set = 0, binding = 20) uniform sampler3D skyLut;
+#define SKY_LUT_LOOKUP
+#include "sky_lut.glsl"
 #include "shadow.glsl"
 #include "water.glsl"
 
@@ -189,7 +197,7 @@ void main() {
         vec3 R = reflect(-V, N);
         float rUp = dot(R, up);
         if (rUp < 0.01) R = normalize(R + up * (0.01 - rUp));
-        vec3 refl = skyRadiance(EARTH_ATMO, skyPos, R, L, 8, jitter);
+        vec3 refl = seaSky(up, R, L);
         vec2 huv;
         // Only where the reflection weighs enough to be seen (grazing views).
         if (F > 0.05 && traceSSR(P, R, huv)) {
@@ -279,7 +287,7 @@ void main() {
             float F = F0 + (1.0 - F0) * pow(1.0 - cosT, 5.0);
             // What is above the water: on screen (land, or the sky pass) when the bent
             // ray lands there, else the atmosphere.
-            vec3 above = skyRadiance(EARTH_ATMO, skyPos, Rt, L, 8, jitter) + sunC * shade * 40.0 * pow(max(dot(Rt, L), 0.0), 2000.0);
+            vec3 above = seaSky(up, Rt, L) + sunC * shade * 40.0 * pow(max(dot(Rt, L), 0.0), 2000.0);
             vec3 s = project(P + Rt * 30.0);
             if (s.z > NEAR_M && onScreen(s.xy) && !underSea(s.xy, 0.0)) above = sceneC(s.xy);
             col = mix(above, inscat, F);

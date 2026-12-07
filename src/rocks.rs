@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const LODS: usize = 4;
-pub const MAX_INSTANCES: usize = 1 << 17;
+pub const MAX_INSTANCES: usize = 1 << 19; // on-screen instances + their copies per shadow cascade
 const MAX_DIST: f64 = 1500.0;
 /// Source rock size (m): sizes below are in these units.
 const BASE: f64 = 0.7;
@@ -245,8 +245,10 @@ pub struct Rocks {
     in_flight: usize,
     sea: f64,
     frame: u64,
-    /// Per (LOD, shadow only): (first cascade reached, instance).
+    /// Per (LOD, shadow only): (cascades reached: bit mask, instance).
     lists: Vec<Vec<(u8, RockInstance)>>,
+    /// Cells received so far (shadow maps drawn before a change miss its rocks).
+    pub generation: u64,
     pub stats: Stats,
 }
 
@@ -278,6 +280,7 @@ impl Rocks {
             sea: f64::NAN,
             frame: 0,
             lists: vec![Vec::new(); LODS * 2],
+            generation: 0,
             stats: Stats::default(),
         }
     }
@@ -290,6 +293,7 @@ impl Rocks {
         tiles: &[(TileKey, (DVec3, f64), bool)],
         sea: f64,
         reach: &[f64; CASCADES],
+        casts: impl Fn(DVec3, f64) -> u8,
         out: &mut Vec<RockInstance>,
         buckets: &mut Vec<Bucket>,
     ) {
@@ -300,6 +304,7 @@ impl Rocks {
         }
         while let Ok((key, s, rocks)) = self.done_rx.try_recv() {
             self.in_flight -= 1;
+            self.generation += 1;
             if let Some(c) = self.cells.get_mut(&key) {
                 c.pending = false;
                 if s == self.sea {
@@ -339,12 +344,18 @@ impl Rocks {
                     x if x > 3.0 => 3,
                     _ => continue,
                 };
-                let ring = if size >= MIN_SHADOW_SIZE {
-                    reach.iter().position(|&r| d <= r).unwrap_or(CASCADES) as u8
-                } else {
-                    CASCADES as u8
-                };
-                if !screen && ring as usize == CASCADES {
+                // Cascades it shadows: within reach, bounding sphere in the cascade's box.
+                let mut mask = 0u8;
+                if size >= MIN_SHADOW_SIZE && d <= reach[CASCADES - 1] {
+                    let s = r.stretch.iter().fold(0.0f32, |a, &b| a.max(b)) as f64;
+                    mask = casts(rel, size * s * 1.25);
+                    for (c, &rc) in reach.iter().enumerate() {
+                        if d > rc {
+                            mask &= !(1 << c);
+                        }
+                    }
+                }
+                if !screen && mask == 0 {
                     continue;
                 }
                 count += screen as usize;
@@ -353,23 +364,37 @@ impl Rocks {
                     quat: r.quat,
                     stretch: [r.stretch[0], r.stretch[1], r.stretch[2], 0.0],
                 };
-                self.lists[lod * 2 + !screen as usize].push((ring, inst));
+                self.lists[lod * 2 + !screen as usize].push((mask, inst));
             }
         }
+        // On-screen instances once; then, per cascade, the casters that land in it.
         out.clear();
         buckets.clear();
-        for (i, l) in self.lists.iter_mut().enumerate() {
+        let nl = self.lists.len() / 2;
+        for lod in 0..nl {
+            let l = &self.lists[lod * 2];
             let n = l.len().min(MAX_INSTANCES - out.len());
             if n == 0 {
                 continue;
             }
-            l.sort_unstable_by_key(|e| e.0);
-            let mut cascade = [0u32; CASCADES];
-            for (c, k) in cascade.iter_mut().enumerate() {
-                *k = l[..n].partition_point(|e| e.0 as usize <= c) as u32;
-            }
-            buckets.push(Bucket { lod: (i / 2) as u8, first: out.len() as u32, count: n as u32, screen: i % 2 == 0, cascade });
+            buckets.push(Bucket { lod: lod as u8, first: out.len() as u32, count: n as u32, screen: true, cascade: [0; CASCADES] });
             out.extend(l[..n].iter().map(|e| e.1));
+        }
+        for c in 0..CASCADES {
+            for lod in 0..nl {
+                let first = out.len();
+                for l in &self.lists[lod * 2..lod * 2 + 2] {
+                    let room = MAX_INSTANCES - out.len();
+                    out.extend(l.iter().filter(|e| e.0 & (1 << c) != 0).map(|e| e.1).take(room));
+                }
+                let n = (out.len() - first) as u32;
+                if n == 0 {
+                    continue;
+                }
+                let mut cascade = [0; CASCADES];
+                cascade[c] = n;
+                buckets.push(Bucket { lod: lod as u8, first: first as u32, count: n, screen: false, cascade });
+            }
         }
         if frame % 60 == 0 {
             self.cells.retain(|_, c| c.pending || c.last_used + 300 > frame);
