@@ -2,12 +2,11 @@
 
 Rust + Vulkan 1.3 (ash, winit). Planète de rayon 63,71 km (Terre / 100) en voxels de 25 cm,
 coins déformables (étirement max ×1,5), relief procédural à
-l'échelle **réelle** de la Terre (1:1), eau, matériaux PBR photoréalistes avec transitions
-naturelles, et une **seconde planète martienne** voisine, visible en grand dans le ciel et où
+l'échelle **réelle** de la Terre (1:1), une mer plate, des surfaces en couleurs unies avec
+transitions naturelles, et une **seconde planète martienne** voisine, visible en grand dans le ciel et où
 l'on peut se poser.
 
 ```bash
-./tools/fetch_materials.sh          # une fois : télécharge les matériaux Terre + Mars (~180 Mo, CC0)
 ./tools/convert_trees.py ~/Downloads/pine-trees-pack-lowpoly-game-ready-lods   # une fois : arbres
 ./tools/convert_rocks.py ~/Downloads/rock-17-free-rock-pack-vol3              # une fois : rochers
 cargo run --release                 # vue orbitale
@@ -15,8 +14,8 @@ cargo run --release -- --preset 3   # à 60 cm du sol
 cargo test --release
 ```
 
-Requiert `glslc` (shaderc) pour compiler les shaders au build. Sans les matériaux, le jeu tourne
-avec des couleurs unies ; sans les packs d'arbres ou de rochers, sans arbres ou rochers.
+Requiert `glslc` (shaderc) pour compiler les shaders au build. Sans les packs d'arbres ou de
+rochers, le jeu tourne sans arbres ou rochers.
 
 ## Contrôles
 
@@ -27,7 +26,6 @@ avec des couleurs unies ; sans les packs d'arbres ou de rochers, sans arbres ou 
 | 1 … 9, 0 | orbite · prairie à 1,7 m · prairie à 60 cm · au-dessus du plus haut sommet · coin du cube · rivage · désert · pente rocheuse · dans une forêt · au-dessus d'une lisière (120 m) |
 | F1 … F4 | Mars vue depuis la Terre · Mars en orbite · au sol sur Mars face à la Terre · cratères martiens |
 | `[` / `]` | baisser / monter le niveau de la mer (10 m, Maj = 100 m) |
-| K / L | moins / plus de nuages |
 | E / Q | monter / descendre le coin visé (point rouge) |
 | flèches | glisser le coin visé dans le plan de la surface |
 | R / Retour arrière | réinitialiser le coin / tous les coins |
@@ -35,7 +33,7 @@ avec des couleurs unies ; sans les packs d'arbres ou de rochers, sans arbres ou 
 | O | ombres du soleil : oui / non |
 | V | visibilité : normale (30 km) · brumeuse (10 km) · brume (2,5 km) · très claire (80 km) |
 
-Options : `--preset N`, `--pitch DEG` (lever le regard après le preset), `--clouds X` (couverture nuageuse, −1 ciel clair … +1 couvert), `--haze N` (visibilité, 0 à 3), `--screenshot fichier.ppm`, `--demo-edits`, `--bench N` (`--still` : caméra immobile). Variables : `NO_VSYNC=1` (mesure sans vsync), `NO_SHADOWS=1` (sans ombres), `TESS_WIRE=1` (fil de fer de la tessellation), `LOD_DEBUG=1`.
+Options : `--preset N`, `--pitch DEG` (lever le regard après le preset), `--haze N` (visibilité, 0 à 3), `--screenshot fichier.ppm`, `--demo-edits`, `--bench N` (`--still` : caméra immobile). Variables : `NO_VSYNC=1` (mesure sans vsync), `NO_SHADOWS=1` (sans ombres), `LOD_DEBUG=1`.
 
 ## Relief (`terrain.rs`)
 
@@ -51,8 +49,7 @@ de bruit de gradient f64, de 2000 km à 3,75 mm.
 | Rochers / sol | 6 m → 4,7 cm | ±45 cm |
 | Graviers | 3 cm → 3,75 mm | ±2,5 mm |
 
-Les octaves plus courtes que 2 voxels (50 cm) ne sont pas dans la géométrie : à cette échelle,
-ce sont les matériaux (relief par tessellation et cartes de normales) qui portent le détail.
+Les octaves plus courtes que 2 voxels (50 cm) ne sont pas dans la géométrie.
 
 Conséquence honnête du 1:1 : une planète de 127 km de diamètre n'est qu'un morceau de « Terre ».
 La couche continentale y est presque constante ; on découpe la planète dans un continent, et le
@@ -73,14 +70,9 @@ la surface est continue, sans marches. Les voxels se cisaillent dans les pentes 
 règle ×1,5 tient naturellement sur ce relief (test `voxel_stretch_on_relief`). Les coins
 déplacés à la main (±0,25 voxel) s'ajoutent par-dessus.
 
-## Matériaux (`materials.rs`, `shaders/terrain.frag`)
+## Surfaces (`shaders/common.glsl`, `shaders/terrain.frag`)
 
-Quatre matériaux PBR CC0 d'[ambientCG](https://ambientcg.com/), en 2K, avec couleur, normales,
-rugosité, occlusion ambiante et hauteur : **Grass004** (herbe), **Ground080** (sable),
-**Rock058** (roche), **Snow010A** (neige / glace des pôles). `tools/fetch_materials.sh` les
-télécharge dans `assets/` (hors git).
-
-**Matériaux décidés à l'échelle du paysage, avec transitions.** Règles, par ordre de priorité :
+Pas de textures : chaque surface a une couleur unie. **Surfaces décidées à l'échelle du paysage, avec transitions.** Règles, par ordre de priorité :
 1. **Roche** sur les pentes raides : pente du relief > 14° mesurée à l'échelle du paysage (32 m).
    La pente locale d'un voxel n'entre pas en compte : pas de points de roche isolés.
 2. **Neige / glace** aux pôles (latitude > ~56°, plus bas en altitude).
@@ -92,22 +84,9 @@ télécharge dans `assets/` (hors git).
   avec le LOD : sinon la roche apparaîtrait et disparaîtrait en s'approchant. Le relief filtré à
   64 m est échantillonné sur une grille globale de 32 m, identique pour toutes les tuiles, et la
   pente est stockée dans chaque sommet.
-- Pas de matériau par voxel : les poids des matériaux varient continûment. Les frontières sont
-  déformées par un bruit (motifs de ~1,5 m et ~6 m) pour ne pas suivre des courbes de niveau, puis
-  mélangées **selon les cartes de hauteur** : dans une transition, le matériau le plus haut à cet
-  endroit l'emporte (le sable remplit les creux entre les pierres, l'herbe perce le sable) au lieu
-  d'un simple fondu. Le displacement de la tessellation utilise exactement le même mélange.
-- **Relief réel (tessellation + displacement)** : à moins de 12 m, chaque triangle des tuiles
-  voxel est subdivisé sur le GPU (une micro-arête ≈ 10 px, 24 subdivisions max) et soulevé par la
-  carte de hauteur des matériaux : roche 25 cm, sable et neige 6 cm, herbe 4 cm. Vraie
-  géométrie, donc vraies silhouettes. Les hauteurs sont mélangées de façon continue entre
-  matériaux (pas de fissure entre deux voxels différents) ; le niveau de subdivision d'une arête
-  ne dépend que de ses deux extrémités (pas de fissure entre triangles). Un patch n'est
-  subdivisé que si son relief dépasse 2 px à l'écran ; le déplacement s'estompe entre 6 et
-  12 m ; les jupes ne sont ni subdivisées ni déplacées.
-- Rendu : textures à l'échelle réelle (1,5 à 2,5 m), ombres propres par marche dans la carte de
-  hauteur jusqu'à 15 m, GGX, ciel hémisphérique, occlusion ambiante, anticrénelage spéculaire
-  géométrique, tone mapping ACES, anisotrope 16×, mipmaps générés sur GPU.
+- Pas de surface par voxel : les poids des surfaces varient continûment. Les frontières sont
+  déformées par un bruit (motifs de ~1,5 m et ~6 m) pour ne pas suivre des courbes de niveau, et
+  les couleurs sont mélangées selon ces poids.
 - Soleil local : 40° au-dessus de l'horizon où que l'on soit (pas de cycle jour/nuit).
 
 ## Arbres (`trees.rs`, `tools/convert_trees.py`, `shaders/tree.*`)
@@ -173,8 +152,7 @@ propres branches) et l'eau : 4 cascades de cartes d'ombre 2048², profondeur D32
   disque de Vogel tourné par pixel) : ombre nette au pied d'un tronc, floue sous la canopée.
 - **Sans acné** : décalage selon la normale, biais de pente au rendu, et chaque échantillon du
   filtre est comparé au plan du récepteur (depuis sa normale géométrique), pas à une profondeur
-  plate. Le terrain tessellé est testé sur sa surface non déplacée : le relief fin (< 25 cm)
-  garde ses ombres par marche dans la carte de hauteur.
+  plate.
 - **Obstacles hors écran** : un arbre ou une colline derrière la caméra peut projeter son ombre
   dans l'image. Le culling garde donc aussi les tuiles et cellules d'arbres dont le volume,
   balayé à l'opposé du soleil (3 km pour le relief, 60 m pour les arbres), entre dans le
@@ -197,9 +175,9 @@ elle couvre ~28° du ciel (55 fois la Lune), et les deux atmosphères ne se touc
   éjectas ; profondeur 5 % du diamètre pour les grands, 12 % pour les petits, parois ≤ ~35°),
   collines, sol rocailleux et dunes dans les creux et les fonds de cratères. Les cratères sont
   des « octaves » comme les autres : tronqués par LOD, interpolés aux coins des tuiles.
-- **Matériaux** (ambientCG, CC0, teintés ocre) : régolithe **Ground108**, poussière et dunes
-  **Ground097**, roche litée **Rock029** sur les parois de cratères et de canyons, glace polaire
-  (la neige, légèrement poussiéreuse). Mêmes 4 emplacements que sur Terre (couches 4 à 7).
+- **Surfaces** (couleurs ocre unies) : régolithe, poussière et dunes, roche sur les parois de
+  cratères et de canyons, glace polaire légèrement poussiéreuse. Mêmes 4 emplacements que sur
+  Terre (couleurs 4 à 7).
 - **Atmosphère** : CO₂ très ténu (~2,6 % de la diffusion gazeuse terrestre) et beaucoup de
   poussière (épaisseur optique ~0,3, diffusant plus le rouge que le bleu, échelle de hauteur
   6 km) : ciel caramel, halo vers l'avant autour du soleil, limbe orangé depuis l'espace. Le
@@ -224,31 +202,11 @@ surface est sous l'eau (fonds jusqu'à ~−630 m) ; `[` et `]` déplacent le niv
   constant*. Là où le sol est plus haut, l'eau passe dessous et le test de profondeur la cache.
 - L'altitude de chaque sommet est calculée au second ordre depuis l'origine de la tuile
   (précise au millimètre sans coordonnées f32 à l'échelle de la planète).
-- **Vagues** (`shaders/water.glsl`) : 48 trains de vagues directionnels, de la houle de 36 m
-  aux rides de 5 cm, dispersion d'eau profonde (ω² = g k), profil exp(sin θ − 1) (crêtes
-  pointues, creux plats), amorties quand le fond remonte. Chaque vecteur d'onde fait un nombre
-  entier de cycles sur 8192 voxels du réseau : la phase est calculée exactement depuis l'origine
-  entière de la tuile (pas de coordonnées f32 à l'échelle de la planète, pas de couture entre
-  tuiles). Les grandes vagues déplacent la géométrie (celles que l'espacement des sommets de la
-  tuile peut porter, ≥ 4 quads), toutes courbent la normale par pixel ; celles plus fines que le
-  pixel élargissent le lobe spéculaire au lieu de scintiller. Les jupes de l'eau pendent sous
-  les vagues pour boucher les fissures entre tuiles de LOD différents.
-- **Rendu en deux temps** : le terrain est dessiné, puis sa couleur et sa profondeur sont
-  copiées ; l'eau (opaque) compose elle-même ce qu'il y a derrière :
-  - réfraction (IOR 1,333) avec rejet des échantillons hors de l'eau (le rivage), flou du fond
-    selon l'épaisseur d'eau traversée ;
-  - absorption de Beer-Lambert par canal le long du vrai trajet sous l'eau (le rouge disparaît
-    en quelques mètres, le bleu-vert porte ~15 m) et diffusion : turquoise sur le sable, bleu
-    marine au large, sans couleurs codées en dur ;
-  - réflexions en espace écran (marche de rayon sur la profondeur du terrain : collines et
-    rivages se reflètent), vrai ciel de l'atmosphère ailleurs, Fresnel, reflet du soleil GGX
-    (ombré par le relief et les arbres), perspective aérienne au loin ;
-  - écume en dentelle (Voronoï + bruit) : liseré sur le sable, rouleaux qui avancent vers la
-    plage, moutons sur les plus hautes crêtes ; lumière à travers les crêtes face au soleil.
-- **Le fond** (`terrain.frag`) reçoit la lumière atténuée par l'eau au-dessus et des caustiques
-  animées, vu d'en haut comme d'en dessous.
-- **Sous l'eau** : brouillard d'eau sur le terrain, surface vue d'en dessous avec la fenêtre de
-  Snell et la réflexion totale au-delà.
+- **Rendu simple** (`shaders/water.frag`) : surface plate et opaque d'une couleur unie, éclairée
+  par le soleil et le ciel, ombrée par le relief et les arbres, voilée par l'air au loin. Ni
+  vagues, ni reflets, ni réfraction, ni écume, ni caustiques. L'eau est dessinée dans la même
+  passe que le terrain, avant le ciel ; ses jupes pendent sous la surface pour boucher les
+  fissures entre tuiles de LOD différents.
 
 ## Atmosphère (`shaders/atmosphere.glsl`, `shaders/sky.frag`)
 
@@ -281,32 +239,6 @@ par image), V les change en direct.
   du trajet) n'est plus dessinée ; le ciel montre le même voile à sa place. Elle reste une
   source d'ombre pour le sol visible dans la portée des ombres. Les tuiles entièrement sous
   la mer ne sont pas concernées (leur surface d'eau peut être plus proche qu'elles).
-
-## Nuages volumétriques (`clouds.rs`, `shaders/clouds.frag`)
-
-Une passe plein écran, dessinée en dernier par-dessus l'image finie, lit la profondeur
-(terrain, arbres, rochers, eau) et marche le long du rayon de chaque pixel.
-
-- **Couche** de 1,5 à 5 km d'altitude, ray marching jusqu'à la profondeur de la scène (les
-  sommets percent les nuages) : jusqu'à 400 pas, de 12 m près de la caméra à 400 m au loin,
-  grands pas dans l'air clair puis retour en arrière au bord d'un nuage.
-- **Forme** : bruit Perlin-Worley 128³ (cellules de ~2 km), découpé par un champ météo 3D
-  (couverture, type de nuage : stratus plats → cumulus bourgeonnants) et un profil vertical
-  par type (bases plates, sommets arrondis) ; bords érodés par du Worley 64³ (bases
-  effilochées, sommets en chou-fleur), plus une octave fine à moins de 6 km. Le champ météo
-  est lu en 3D sur la sphère (pas de carte 2D à replier), deux fois, à deux échelles
-  tournées, pour casser la répétition.
-- **Éclairage** : marche vers le soleil (auto-ombrage sur ~4 km), phase Henyey-Greenstein à
-  deux lobes (liseré argenté à contre-jour), diffusion multiple approchée par octaves
-  (Wrenninge), lumière du ciel au-dessus et rebond du sol en dessous, occultée dans les
-  parties denses ; intégration conservant l'énergie (Hillaire). Couleur du soleil, lumière
-  du ciel et voile atmosphérique devant les nuages viennent de `atmosphere.glsl`.
-- **Composition** : les nuages sont tone mappés seuls puis posés par « over » prémultiplié ;
-  le facteur de destination du mélange assombrit aussi le sol sous leur **ombre** (~80 % de
-  la lumière du terrain, ~40 % sur l'eau qui reflète surtout le ciel, atténuée avec le voile).
-- Le vent (11 m/s) déplace les nuages, les sommets penchent sous le vent, le détail évolue.
-- Les trois volumes de bruit (périodiques) sont générés au démarrage sur tous les cœurs
-  (< 1 s) avec leurs mipmaps (blits GPU), choisis selon l'empreinte de chaque échantillon.
 
 ## Architecture
 
@@ -341,12 +273,5 @@ sont recyclés qu'une fois sortis des frames en vol. Les tan() de la projection 
 normale octaédrique snorm16×2) ; les coordonnées du réseau ne sont pas stockées mais déduites de
 `gl_VertexIndex`. Positions en f64 côté CPU, rendu relatif à la caméra (précision millimétrique à
 63 km du centre), profondeur inversée infinie en D32F (plan proche à 1 cm). Un index buffer
-partagé, **un `vkCmdDrawIndexedIndirect` pour toute la planète**, plus un pour l'eau
-(après copie de la couleur et de la profondeur du terrain).
+partagé, **un `vkCmdDrawIndexedIndirect` pour toute la planète**, plus un pour l'eau.
 
-Mesuré sur Intel Panther Lake (iGPU), fenêtre HiDPI en 2880×1620 (4,7 Mpx), caméra immobile,
-sans vsync : 65 à 76 fps sur les vues au sol, 120 en orbite. Détail du coût au sol : la
-tessellation ≈ 10 %, les ombres de carte de hauteur ≈ 0, l'échantillonnage des textures
-(RGBA8 non compressées) l'essentiel ; sans textures, le même shader tourne à 130 fps. Piste
-suivante : compression GPU des textures (BC1/BC4/BC5, 4× moins de bande passante).
-LOD et culling : 0,5 à 0,6 ms CPU par image.

@@ -1,17 +1,12 @@
-// Shared by the terrain fragment and tessellation-evaluation shaders: material
-// constants, desert field and the material rules.
+// Shared by the terrain shaders: surface constants, desert field and the surface rules.
 
-// Material slots (same 4 on every planet): Earth grass / sand / rock / snow, Mars
-// regolith / dust / rock / ice. Texture layer = slot + 4 * planet.
+// Surface slots (same 4 on every planet): Earth grass / sand / rock / snow, Mars
+// regolith / dust / rock / ice. Colour index = slot + 4 * planet.
 const int GRASS = 0, SAND = 1, ROCK = 2, SNOW = 3;
-const float VOXEL_M = 0.25;
-// Real-world texture size, in voxels (25 cm), per layer.
-const int PERIOD[8] = int[](6, 8, 10, 8, 8, 8, 10, 8);
-// Real relief carried by each height map (m): displacement amplitude, per layer.
-const float DISP[8] = float[](0.04, 0.06, 0.25, 0.06, 0.10, 0.08, 0.30, 0.05);
-// Albedo tint per layer: Mars' textures pulled toward its rusty ochre palette.
-const vec3 TINT[8] = vec3[](vec3(1.0), vec3(1.0), vec3(1.0), vec3(1.0),
-                            vec3(1.15, 0.72, 0.50), vec3(1.10, 0.68, 0.46), vec3(1.05, 0.80, 0.66), vec3(1.0, 0.92, 0.86));
+// Plain colour per slot (linear RGB): no textures.
+const vec3 SURFACE_COLOR[8] = vec3[](
+    vec3(0.048, 0.098, 0.019), vec3(0.552, 0.434, 0.246), vec3(0.136, 0.132, 0.127), vec3(0.807, 0.838, 0.887),
+    vec3(0.305, 0.097, 0.042), vec3(0.515, 0.188, 0.076), vec3(0.216, 0.061, 0.029), vec3(0.838, 0.753, 0.716));
 const vec3 POLE = vec3(0.0, 1.0, 0.0);
 
 // Planets: tiles carry face + 8 * planet. Mars' centre in the world (= Earth) frame,
@@ -83,21 +78,6 @@ vec4 surfaceWeights(int planet, vec4 t, float n) {
 float boundaryNoise(vec3 p) {
     return (0.65 * vnoise(p * (1.0 / 6.0)) + 0.35 * vnoise(p * (1.0 / 1.5) + 7.3)) * 2.0 - 1.0;
 }
-// Height-based blend: in a transition the material whose height map is higher there
-// wins (sand fills the gaps between stones, grass tufts poke through sand), instead
-// of a flat cross-fade. Continuous in w: a material with w = 0 gets no weight.
-vec4 heightBlend(vec4 w, vec4 h) {
-    vec4 a = w + 0.6 * h * clamp(w * 8.0, 0.0, 1.0);
-    float ma = max(max(a.x, a.y), max(a.z, a.w)) - 0.12;
-    vec4 b = max(a - ma, 0.0);
-    return b / max(b.x + b.y + b.z + b.w, 1e-4);
-}
-
-// Texture coordinates: wrap on the exact integer origin so they stay small (f32-exact).
-vec2 matUV(int m, ivec2 origin, vec2 g) {
-    return (vec2(origin % PERIOD[m]) + g) / float(PERIOD[m]);
-}
-
 vec3 aces(vec3 x) {
     return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
 }

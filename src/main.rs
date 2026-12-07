@@ -1,10 +1,8 @@
 mod camera;
-mod clouds;
 mod fields;
 mod gpu;
 mod haze;
 mod lod;
-mod materials;
 mod mesh;
 mod planet;
 mod planets;
@@ -16,7 +14,7 @@ mod trees;
 
 use camera::Camera;
 use glam::DVec3;
-use gpu::{Gpu, Push, CloudPush};
+use gpu::{ApPush, Gpu, Push};
 use lod::{Lod, TileGpu, View};
 use planet::{FACES, RADIUS, VOXEL};
 use std::collections::HashSet;
@@ -39,8 +37,6 @@ struct Args {
     demo_edits: bool,
     bench: u64,
     still: bool,
-    /// Cloud coverage offset (K / L), -1 clear sky … +1 overcast.
-    clouds: f32,
     /// Extra camera pitch after the preset (degrees, + = up).
     pitch: f64,
     /// Weather visibility: index into `haze::CONDITIONS`.
@@ -52,7 +48,7 @@ struct Args {
 }
 
 fn parse_args() -> Args {
-    let mut a = Args { preset: 1, screenshot: None, max_frames: 600, demo_edits: false, bench: 0, still: false, clouds: 0.0, pitch: 0.0, haze: 0, sun_hour: 14.5, size: None };
+    let mut a = Args { preset: 1, screenshot: None, max_frames: 600, demo_edits: false, bench: 0, still: false, pitch: 0.0, haze: 0, sun_hour: 14.5, size: None };
     let mut it = std::env::args().skip(1);
     while let Some(s) = it.next() {
         match s.as_str() {
@@ -60,7 +56,6 @@ fn parse_args() -> Args {
             "--screenshot" => a.screenshot = it.next().map(PathBuf::from),
             "--bench" => a.bench = it.next().and_then(|v| v.parse().ok()).unwrap_or(600),
             "--still" => a.still = true,
-            "--clouds" => a.clouds = it.next().and_then(|v| v.parse().ok()).unwrap_or(0.0),
             "--pitch" => a.pitch = it.next().and_then(|v| v.parse().ok()).unwrap_or(0.0),
             "--haze" => a.haze = it.next().and_then(|v| v.parse().ok()).unwrap_or(0) % haze::CONDITIONS.len(),
             "--demo-edits" => a.demo_edits = true,
@@ -326,7 +321,7 @@ impl App {
             part.counts = lod.update(&view_of(p), &mut part.gpu, &mut part.slots, &mut part.water);
         }
         // Merge, keeping the order the GPU expects: plain on-screen tiles of every planet,
-        // then tessellated ones, then shadow-only ones. `index[p][i]`: merged position.
+        // then near voxel ones, then shadow-only ones. `index[p][i]`: merged position.
         self.draws.clear();
         self.slots.clear();
         self.water.clear();
@@ -462,7 +457,7 @@ impl App {
                 sun.x,
                 sun.y,
                 sun.z,
-                // w: time (waves, wind), frozen for screenshots (reproducible).
+                // w: time, frozen for screenshots (reproducible).
                 if self.args.screenshot.is_some() { 10.0 } else { self.start.elapsed().as_secs_f32() },
             ],
             target,
@@ -471,15 +466,14 @@ impl App {
         };
         let tan_y = (self.cam.fov_y * 0.5).tan() as f32;
         let (r, u, f) = (self.cam.right().as_vec3(), self.cam.up().as_vec3(), self.cam.fwd().as_vec3());
-        let cloud = CloudPush {
+        let ap = ApPush {
             right: [r.x, r.y, r.z, tan_y * w as f32 / h as f32],
             up: [u.x, u.y, u.z, tan_y],
             fwd: [f.x, f.y, f.z, camera::NEAR],
-            cam_pos: [push.cam_pos[0], push.cam_pos[1], push.cam_pos[2], push.sun_dir[3]], // w: time (wind)
-            sun: [sun.x, sun.y, sun.z, self.args.clouds],
+            cam_pos: [push.cam_pos[0], push.cam_pos[1], push.cam_pos[2], push.sun_dir[3]],
+            sun: [sun.x, sun.y, sun.z, 0.0],
             params: [w as f32, h as f32, RADIUS as f32, self.lods[planets::EARTH].sea_level as f32],
             haze: haze::CONDITIONS[self.haze].ubo(),
-            temporal: [0.0; 4],
         };
 
         // Headless-ish capture mode: wait for streaming to settle, then shoot and quit.
@@ -489,7 +483,6 @@ impl App {
                 && self.rocks.as_ref().is_none_or(|r| r.stats.missing == 0);
             let idle = self.lods.iter().all(|l| l.idle());
             self.idle_frames = if idle && trees_ready { self.idle_frames + 1 } else { 0 };
-            // (24 frames at least: the clouds' 1-in-16 march has visited every pixel.)
             if (self.idle_frames > 5 && self.frame >= 24) || self.frame >= self.args.max_frames {
                 shot = Some(p.clone());
             }
@@ -498,7 +491,7 @@ impl App {
             shot = Some(PathBuf::from(format!("shot-{}.ppm", self.frame)));
         }
         let lod = &self.lods[here];
-        if let Some(path) = gpu.end_frame(&push, &cloud, n, shot.as_deref()) {
+        if let Some(path) = gpu.end_frame(&push, &ap, n, shot.as_deref()) {
             let s = lod.stats;
             println!(
                 "captured {} after {} frames | alt {} | drawn {} | cached {} | finest level {} | trees {}",
@@ -561,13 +554,6 @@ impl ApplicationHandler for App {
             })
             .unwrap(),
         );
-        let t0 = Instant::now();
-        let mats = materials::load(&materials::default_dir());
-        if mats.loaded.is_empty() {
-            eprintln!("materials: none found, using flat colours (run tools/fetch_materials.sh)");
-        } else {
-            println!("materials: {} loaded in {:.2}s", mats.loaded.join(", "), t0.elapsed().as_secs_f64());
-        }
         let t1 = Instant::now();
         let tree_assets = trees::load(&trees::default_dir());
         match &tree_assets {
@@ -580,15 +566,10 @@ impl ApplicationHandler for App {
             Some(_) => println!("rocks: loaded in {:.2}s", t2.elapsed().as_secs_f64()),
             None => eprintln!("rocks: none found (run tools/convert_rocks.py <pack directory>)"),
         }
-        let t3 = Instant::now();
-        let cloud_noise = clouds::generate();
-        println!("clouds: noise volumes generated in {:.2}s", t3.elapsed().as_secs_f64());
-        let gpu = Gpu::new(&window, &mats, tree_assets.as_ref(), rock_assets.as_ref(), &cloud_noise);
-        drop(cloud_noise);
+        let gpu = Gpu::new(&window, tree_assets.as_ref(), rock_assets.as_ref());
         self.rocks = rock_assets.is_some().then(rocks::Rocks::new);
         drop(rock_assets);
         self.trees = tree_assets.as_ref().map(|a| trees::Trees::new(&a.species));
-        drop(mats);
         drop(tree_assets);
         println!("GPU: {}", gpu.gpu_name);
         // The vertex arena is split between the planets.
@@ -652,8 +633,6 @@ impl ApplicationHandler for App {
                         }
                     }
                     KeyCode::F12 if !event.repeat => self.want_shot = true,
-                    KeyCode::KeyK => self.args.clouds = (self.args.clouds - 0.05).max(-1.0),
-                    KeyCode::KeyL => self.args.clouds = (self.args.clouds + 0.05).min(1.0),
                     KeyCode::Digit1 => self.cam.preset(1),
                     KeyCode::Digit2 => self.cam.preset(2),
                     KeyCode::Digit3 => self.cam.preset(3),

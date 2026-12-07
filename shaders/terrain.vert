@@ -18,7 +18,7 @@ layout(std430, set = 0, binding = 0) readonly buffer Tiles { Tile tiles[]; };
 
 layout(push_constant) uniform PC {
     mat4 viewProj; // rotation-only view (camera at origin) * reversed-Z infinite proj
-    vec4 sunDir;   // w: time (s), animates the sea
+    vec4 sunDir;   // w: time (s)
     vec4 target;   // xyz: picked corner relative to camera, w: highlight radius
     vec4 params;   // xy: viewport size, w: sea level (m)
     vec4 camPos;   // xyz: camera in planet frame, w: planet radius
@@ -31,14 +31,11 @@ layout(location = 3) flat out ivec3 vOriginFace;
 layout(location = 4) out float vAlt; // terrain altitude (m); under water: depth = sea - vAlt
 layout(location = 5) out vec3 vUp;
 layout(location = 6) out float vSlope; // landform slope (degrees); water: 0 on skirts
-layout(location = 7) out float vSkirt; // 1 on skirt bottoms (crack fillers); water: wave height (m)
+layout(location = 7) out float vSkirt; // 1 on skirt bottoms (crack fillers)
 layout(location = 8) out float vArid;  // desert field (varies over ~20 km: per vertex is plenty)
 layout(location = 9) out float vForest; // forest density (tints the ground where trees stop)
-layout(location = 10) out float vDisp;  // tessellation displacement along vNormal (m)
-layout(location = 11) out vec3 vFlat;   // water: undisplaced sea-surface position (camera-relative)
 
 #include "common.glsl"
-#include "water.glsl"
 
 const int GRID_V = 33;
 const int GRID_VERTS = GRID_V * GRID_V;
@@ -84,17 +81,10 @@ void main() {
     vSkirt = local < GRID_VERTS ? 0.0 : 1.0;
     vSlope = WATER ? 1.0 - vSkirt : inMaterial.x * 90.0; // water: 0 on skirts
     if (WATER) {
-        // Same tile, projected onto the sea surface; where the ground is higher the
-        // water ends up below it and the depth test hides it. Then the waves that this
-        // tile's vertex spacing can carry (≥ 4 quads), the rest is per pixel.
-        rel += up * (pc.params.w - alt);
-        vFlat = rel;
-        float lost;
-        float h = seaWaves(t.originFaceBase.xy, vGrid, pc.sunDir.w, 4.0 * t.offsetStep.w, pc.params.w - alt, lost).x;
-        // Skirts hang below the waves: neighbouring tiles of another LOD carry other
-        // wave bands, the skirt hides the crack between them.
-        rel += up * (h - 0.6 * vSkirt);
-        vSkirt = h;
+        // Same tile, projected onto the flat sea surface; where the ground is higher
+        // the water ends up below it and the depth test hides it. Skirts hang a little
+        // below it to hide cracks between tiles of different LOD.
+        rel += up * (pc.params.w - alt - 0.6 * vSkirt);
     }
     vRel = rel;
     vNormal = octDecode(inNormalOct);
@@ -104,6 +94,5 @@ void main() {
     int planet = planetOf(t.originFaceBase.z);
     vArid = WATER ? 0.0 : planet == MARS ? marsDust(up) : aridity(up);
     vForest = WATER || planet == MARS ? 0.0 : forest(up);
-    vDisp = 0.0;
     gl_Position = pc.viewProj * vec4(rel, 1.0);
 }

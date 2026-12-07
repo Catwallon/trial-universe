@@ -24,10 +24,8 @@ use std::sync::{Arc, RwLock};
 pub const FRAMES_IN_FLIGHT: u64 = 2;
 /// Regions with moved corners refine until one voxel is bigger than this on screen.
 pub const EDIT_VOXEL_PX: f64 = 2.0;
-/// Voxel tiles closer than this get the tessellated (displaced) pipeline.
+/// Voxel tiles closer than this are emitted as a separate group (after the plain ones).
 pub const DISPLACE_RANGE: f64 = 12.0;
-/// Highest wave crest + swash above mean sea level (m), see water.frag / terrain.vert.
-pub const WAVE_MARGIN: f64 = 1.5;
 
 /// Per-draw data read by the vertex shader (std430, 64 bytes).
 #[repr(C)]
@@ -320,7 +318,7 @@ impl Lod {
         let e = &self.tiles[&key];
         let (c, r) = e.bounds;
         let vis = Self::visible(ctx, e.bounds);
-        if vis != Vis::Screen || e.h.1 < self.sea_level + WAVE_MARGIN {
+        if vis != Vis::Screen || e.h.1 < self.sea_level {
             return vis;
         }
         let dist = (c - ctx.pos).length() - r;
@@ -505,7 +503,7 @@ impl Lod {
     }
 
     /// Select, request and emit the tiles to draw this frame (plain tiles first, then
-    /// the voxel tiles near enough to be tessellated and displaced, then the tiles
+    /// the voxel tiles near the camera, then the tiles
     /// that are only shadow casters), plus the subset (indices into `out_gpu`) that
     /// reaches below sea level and needs a water draw.
     /// Returns the number of plain on-screen draws and of all on-screen draws.
@@ -559,8 +557,7 @@ impl Lod {
         let mut finest = ROOT_LEVEL;
         for (key, r, h_min, _, screen) in draws {
             finest = finest.min(key.level);
-            // Margin: waves run up the beach above the mean sea level.
-            if screen && h_min < self.sea_level + WAVE_MARGIN {
+            if screen && h_min < self.sea_level {
                 out_water.push(out_gpu.len() as u32);
             }
             let c_len = r.center.length();
