@@ -42,33 +42,3 @@ pub fn aridity(up: DVec3) -> f32 {
     let u = up.as_vec3();
     fbm([u.x * 3.0 + 17.0, u.y * 3.0 - 4.0, u.z * 3.0 + 9.0], &[(1.0, 0.5), (2.03, 0.25), (4.01, 0.125)])
 }
-
-/// Forest density in [0, 1]: patches of a few km with ~1 km detail on their edges,
-/// 0 outside forests. GLSL: `forest`.
-pub fn forest(up: DVec3) -> f32 {
-    let u = up.as_vec3();
-    let f = fbm(
-        [u.x * 12.0 + 3.1, u.y * 12.0 + 7.7, u.z * 12.0 - 2.3],
-        &[(1.0, 0.5), (2.03, 0.25), (4.01, 0.125), (8.05, 0.0625)],
-    );
-    let t = ((f - 0.52) / 0.10).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-/// Rock clustering in [0, 1]: boulder fields of ~100 m with ~40 m detail (CPU only).
-pub fn rock_clusters(up: DVec3) -> f32 {
-    let u = up.as_vec3();
-    fbm([u.x * 600.0 + 5.3, u.y * 600.0 - 1.9, u.z * 600.0 + 8.1], &[(1.0, 0.65), (2.5, 0.35)])
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn forest_covers_part_of_the_planet() {
-        let n = 20_000;
-        let covered = (0..n).filter(|&i| forest(crate::terrain::fib(i, n)) > 0.0).count() as f64 / n as f64;
-        assert!((0.1..0.7).contains(&covered), "forest coverage {covered}");
-    }
-}

@@ -141,16 +141,6 @@ pub fn surface_position(c: [i64; 3], dir: DVec3, h: f64, edit: Option<[i8; 4]>) 
     }
 }
 
-/// Unit direction of a continuous position (i, j) (cells) on a face.
-pub fn face_dir(face: usize, i: f64, j: f64) -> DVec3 {
-    let f = FACES[face];
-    let mut c = [0.0; 3];
-    c[f.u] = i.clamp(0.0, NF);
-    c[f.v] = j.clamp(0.0, NF);
-    c[f.n] = if f.n_pos { NF } else { 0.0 };
-    DVec3::new(warp(c[0]), warp(c[1]), warp(c[2])).normalize()
-}
-
 /// Continuous face coordinates of a direction: (face, i, j) in cells.
 pub fn face_coords(p: DVec3) -> (usize, f64, f64) {
     let a = p.abs();

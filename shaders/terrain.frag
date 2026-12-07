@@ -1,8 +1,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 // Terrain shading: plain colours per surface (grass, sand, rock, snow) blended at
-// landscape scale (never per voxel), cascaded soft sun shadows from the relief and the
-// trees, GGX lighting, ACES tone mapping.
+// landscape scale (never per voxel), GGX lighting, ACES tone mapping.
 
 layout(location = 0) in vec3 vRel;
 layout(location = 1) in vec3 vNormal;
@@ -12,7 +11,6 @@ layout(location = 4) in float vAlt;
 layout(location = 5) in vec3 vUp;
 layout(location = 6) in float vSlope;
 layout(location = 8) in float vArid;
-layout(location = 9) in float vForest;
 
 layout(push_constant) uniform PC {
     mat4 viewProj;
@@ -35,7 +33,6 @@ layout(set = 0, binding = 18) uniform sampler3D apIns;
 layout(set = 0, binding = 19) uniform sampler3D apTr;
 #include "ap.glsl"
 #include "atmosphere.glsl"
-#include "shadow.glsl"
 
 // Roughness per slot: vegetation and sand are never glossy.
 const float ROUGH[4] = float[](0.85, 0.75, 0.6, 0.45);
@@ -63,9 +60,6 @@ void main() {
         albedo += SURFACE_COLOR[L0 + m] * w[m];
         rough += ROUGH[m] * w[m];
     }
-    // Beyond the trees' draw distance, forests show as a dark canopy tint on grass.
-    float canopy = vForest * w[GRASS] * smoothstep(900.0, 1500.0, dist);
-    albedo = mix(albedo, vec3(0.018, 0.035, 0.016), canopy * 0.85);
 
     // --- GGX + Lambert, sun + sky.
     float ndl = max(dot(N, L), 0.0);
@@ -84,14 +78,8 @@ void main() {
     vec3 world = pc.camPos.xyz + vRel;
     vec3 sun = sunAt(planet, world, L);
     float daylight = smoothstep(-0.12, 0.25, dot(up, L));
-    // Sun shadows (relief, trees), only where direct sunlight arrives.
-    float shadow = 1.0;
-    if (ndl > 0.0 && max(sun.r, max(sun.g, sun.b)) > 0.0) shadow = sunShadow(vRel, N, L, gl_FragCoord.xy);
-    // Canopy: under forests (they grow on grass) the trees above hide part of the sky
-    // (their direct shadows are in the shadow maps).
-    float under = vForest * w[GRASS] * (1.0 - smoothstep(900.0, 1500.0, dist));
-    vec3 direct = (albedo * (1.0 - F) + spec) * sun * ndl * shadow;
-    vec3 ambient = albedo * mix(BOUNCE, SKY, dot(N, up) * 0.5 + 0.5) * daylight * (1.0 - 0.45 * under);
+    vec3 direct = (albedo * (1.0 - F) + spec) * sun * ndl;
+    vec3 ambient = albedo * mix(BOUNCE, SKY, dot(N, up) * 0.5 + 0.5) * daylight;
     vec3 col = direct + ambient;
 
     // --- aerial perspective: air between the camera and this point (not under the sea).

@@ -37,13 +37,6 @@ float aridity(vec3 up) {
     return (0.5 * vnoise(p) + 0.25 * vnoise(p * 2.03) + 0.125 * vnoise(p * 4.01)) / 0.875;
 }
 
-// Forest density in [0, 1] (patches of a few km). Mirrored in src/fields.rs (`forest`).
-float forest(vec3 up) {
-    vec3 p = up * 12.0 + vec3(3.1, 7.7, -2.3);
-    float f = (0.5 * vnoise(p) + 0.25 * vnoise(p * 2.03) + 0.125 * vnoise(p * 4.01) + 0.0625 * vnoise(p * 8.05)) / 0.9375;
-    return smoothstep(0.52, 0.62, f);
-}
-
 // Mars: bright dust plains vs darker regolith (features of ~10 km).
 float marsDust(vec3 up) {
     vec3 p = up * 6.0 + vec3(-5.1, 2.3, 8.7);

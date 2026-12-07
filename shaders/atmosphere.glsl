@@ -22,7 +22,7 @@ const float PI = 3.14159265;
 const float PLANET_R = 63710.0;
 #ifndef HAZE // passes without the frame uniforms define it themselves
 #include "frame.glsl"
-#define HAZE sh.haze // x: aerosol extinction at sea level (1/m), y: its scale height (m)
+#define HAZE frame.haze // x: aerosol extinction at sea level (1/m), y: its scale height (m)
 #endif
 const vec3 BETA_R = vec3(5.802, 13.558, 33.1) * 1e-6;     // Earth Rayleigh scattering = extinction
 // Ozone absorption (25 km layer), folded into the Rayleigh density: same column

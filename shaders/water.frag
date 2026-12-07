@@ -1,7 +1,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 // Sea shading: a flat, opaque surface of plain colour, lit by the sun and the sky
-// (no waves, reflections, refraction, foam or caustics), hazed by the air in between.
+// (no waves, reflections, refraction, foam, caustics or shadows), hazed by the air in between.
 
 layout(location = 0) in vec3 vRel;  // sea surface, camera-relative
 layout(location = 4) in float vAlt; // ground altitude under this lattice point (m)
@@ -25,7 +25,6 @@ layout(set = 0, binding = 18) uniform sampler3D apIns;
 layout(set = 0, binding = 19) uniform sampler3D apTr;
 #include "ap.glsl"
 #include "atmosphere.glsl"
-#include "shadow.glsl"
 
 const vec3 WATER_COLOR = vec3(0.010, 0.045, 0.080);
 const vec3 SKY = vec3(0.32, 0.45, 0.68) * 0.7;
@@ -42,8 +41,7 @@ void main() {
     vec3 sun = SUN_SPACE * sunTransmittance(EARTH_ATMO, world, L);
     float daylight = smoothstep(-0.12, 0.25, dot(up, L));
     float ndl = max(dot(up, L), 0.0);
-    float shade = ndl > 0.0 ? sunShadow(vRel, up, L, gl_FragCoord.xy) : 1.0;
-    vec3 col = WATER_COLOR * (sun * ndl * shade + SKY * daylight);
+    vec3 col = WATER_COLOR * (sun * ndl + SKY * daylight);
 
     if (camSea >= 0.0) col = aerial(col, pc.camPos.xyz, vRel, EARTH, L, ign(gl_FragCoord.xy));
 

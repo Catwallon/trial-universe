@@ -6,15 +6,12 @@ mod lod;
 mod mesh;
 mod planet;
 mod planets;
-mod rocks;
-mod shadow;
 mod sun;
 mod terrain;
-mod trees;
 
 use camera::Camera;
 use glam::DVec3;
-use gpu::{ApPush, Gpu, Push};
+use gpu::{ApPush, FrameUbo, Gpu, Push};
 use lod::{Lod, TileGpu, View};
 use planet::{FACES, RADIUS, VOXEL};
 use std::collections::HashSet;
@@ -85,7 +82,8 @@ struct Part {
     gpu: Vec<TileGpu>,
     slots: Vec<u32>,
     water: Vec<u32>,
-    counts: (usize, usize),
+    /// Plain (coarse) draws, before the near voxel tiles.
+    coarse: usize,
 }
 
 struct App {
@@ -98,15 +96,9 @@ struct App {
     cam: Camera,
     keys: HashSet<KeyCode>,
     grabbed: bool,
-    /// Voxel borders: 0 off, 1 voxels, 2 voxels + 32/1024 blocks.
-    /// Sun shadows (O toggles).
-    shadows: bool,
     /// Weather: index into `haze::CONDITIONS` (V cycles).
     haze: usize,
     sun: sun::Sun,
-    shadow_lists: [Vec<u32>; shadow::CASCADES],
-    shadow_cache: shadow::ShadowCache,
-    shadow_planet: usize,
     last: Instant,
     title_t: f64,
     frames_since_title: u32,
@@ -117,12 +109,6 @@ struct App {
     draws: Vec<TileGpu>,
     slots: Vec<u32>,
     water: Vec<u32>,
-    trees: Option<trees::Trees>,
-    tree_inst: Vec<trees::TreeInstance>,
-    tree_buckets: Vec<trees::Bucket>,
-    rocks: Option<rocks::Rocks>,
-    rock_inst: Vec<rocks::RockInstance>,
-    rock_buckets: Vec<rocks::Bucket>,
     lod_us: f64,
     bench_start: Instant,
     frame_ms: Vec<f64>,
@@ -283,26 +269,7 @@ impl App {
         let sun_d = self.sun.dir();
         let here = self.cam.planet;
         let sun = sun_d.as_vec3();
-        let ideal = shadow::Cascades::new(
-            &shadow::ViewParams {
-                pos: self.cam.local(),
-                fwd: self.cam.fwd(),
-                tan_half_fov_y: (self.cam.fov_y * 0.5).tan(),
-                aspect: w as f64 / h as f64,
-                altitude: self.cam.altitude(),
-            },
-            sun_d,
-        );
-        // Cached cascades: only those due are rendered this frame (`refresh` bits).
-        if here != self.shadow_planet || !self.shadows {
-            self.shadow_cache.clear();
-            self.shadow_planet = here;
-        }
-        let generation = self.trees.as_ref().map_or(0, |t| t.generation) + self.rocks.as_ref().map_or(0, |r| r.generation);
-        let (cascades, refresh) = self.shadow_cache.update(&ideal, self.cam.local(), self.cam.fwd(), sun_d, generation);
-        let refresh = if self.shadows { refresh } else { (1 << shadow::CASCADES) - 1 };
-        // Each planet's LOD works in its own frame (camera relative to its centre); only
-        // the camera's planet keeps off-screen tiles as shadow casters.
+        // Each planet's LOD works in its own frame (camera relative to its centre).
         let view_of = |p: usize| View {
             pos: self.cam.pos - planets::center(p),
             fwd: self.cam.fwd(),
@@ -311,17 +278,15 @@ impl App {
             tan_half_fov_y: (self.cam.fov_y * 0.5).tan(),
             aspect: w as f64 / h as f64,
             viewport_h: h as f64,
-            sun: sun_d,
-            shadow_far: if self.shadows && p == here { cascades.far } else { -shadow::TERRAIN_SWEEP },
             haze: planets::haze(p, haze::CONDITIONS[self.haze]),
         };
         let t0 = Instant::now();
         for (p, lod) in self.lods.iter_mut().enumerate() {
             let part = &mut self.parts[p];
-            part.counts = lod.update(&view_of(p), &mut part.gpu, &mut part.slots, &mut part.water);
+            part.coarse = lod.update(&view_of(p), &mut part.gpu, &mut part.slots, &mut part.water);
         }
-        // Merge, keeping the order the GPU expects: plain on-screen tiles of every planet,
-        // then near voxel ones, then shadow-only ones. `index[p][i]`: merged position.
+        // Merge, keeping the order the GPU expects: plain tiles of every planet, then near
+        // voxel ones. `index[p][i]`: merged position.
         self.draws.clear();
         self.slots.clear();
         self.water.clear();
@@ -329,14 +294,9 @@ impl App {
         for (p, part) in self.parts.iter().enumerate() {
             index[p] = vec![0; part.gpu.len()];
         }
-        for range in 0..3 {
+        for range in 0..2 {
             for (p, part) in self.parts.iter().enumerate() {
-                let (nc, ns) = part.counts;
-                let r = match range {
-                    0 => 0..nc,
-                    1 => nc..ns,
-                    _ => ns..part.gpu.len(),
-                };
+                let r = if range == 0 { 0..part.coarse } else { part.coarse..part.gpu.len() };
                 for i in r {
                     index[p][i] = self.draws.len() as u32;
                     self.draws.push(part.gpu[i]);
@@ -347,16 +307,14 @@ impl App {
         for (p, part) in self.parts.iter().enumerate() {
             self.water.extend(part.water.iter().map(|&i| index[p][i as usize]));
         }
-        let n_coarse: usize = self.parts.iter().map(|p| p.counts.0).sum();
-        let n_screen: usize = self.parts.iter().map(|p| p.counts.1).sum();
+        let n_coarse: usize = self.parts.iter().map(|p| p.coarse).sum();
         let lod = &self.lods[here];
-        let view = view_of(planets::EARTH);
         self.lod_us += t0.elapsed().as_secs_f64() * 1e6;
         if self.args.bench > 0 {
             self.frame_ms.push(raw_dt * 1e3);
             if self.frame == self.args.bench / 4 {
                 // Steady state only: drop the start-up (streaming) frames.
-                gpu.gpu_ms = [0.0; 13];
+                gpu.gpu_ms = Default::default();
                 gpu.gpu_frames = 0;
             }
             if self.frame > self.args.bench / 4 {
@@ -385,9 +343,8 @@ impl App {
                 pct(0.95),
                 pct(0.99),
                 pct(1.0),
-                gpu.gpu_ms[..8].iter().sum::<f64>() / g,
-                gpu::PASS_NAMES.iter().zip(gpu.gpu_ms.iter()).map(|(n, t)| format!("{n} {:.2}", t / g)).collect::<Vec<_>>().join(" ")
-                    + &format!(" [ap {:.2} c0 {:.2} c1 {:.2} c2 {:.2} c3 {:.2}]", gpu.gpu_ms[8] / g, gpu.gpu_ms[9] / g, gpu.gpu_ms[10] / g, gpu.gpu_ms[11] / g, gpu.gpu_ms[12] / g),
+                gpu.gpu_ms.iter().sum::<f64>() / g,
+                gpu::PASS_NAMES.iter().zip(gpu.gpu_ms.iter()).map(|(n, t)| format!("{n} {:.2}", t / g)).collect::<Vec<_>>().join(" "),
             );
             println!(
                 "bench: {} frames in {:.2}s = {:.0} fps | LOD+cull CPU {:.0} µs/frame | last frame: {} tiles, alt {}",
@@ -398,48 +355,9 @@ impl App {
                 lod.stats.drawn,
                 fmt_len(self.cam.altitude())
             );
-            if std::env::var_os("SHADOW_STATS").is_some() {
-                for c in 0..shadow::CASCADES {
-                    let tr: u32 = self.tree_buckets.iter().map(|b| b.cascade[c]).sum();
-                    let tl: Vec<u32> = (0..4).map(|l| self.tree_buckets.iter().filter(|b| b.lod == l).map(|b| b.cascade[c]).sum()).collect();
-                    let ro: u32 = self.rock_buckets.iter().map(|b| b.cascade[c]).sum();
-                    println!("cascade {c}: r {:.0} m | tiles {} | trees {tr} by lod {tl:?} | rocks {ro}", cascades.c[c].radius, self.shadow_lists[c].len());
-                }
-            }
             el.exit();
         }
-        // Shadow casters per cascade: every drawn tile (on screen or not) whose bounding
-        // sphere reaches the cascade's box.
-        for (c, list) in self.shadow_lists.iter_mut().enumerate() {
-            list.clear();
-            if self.shadows && refresh & (1 << c) != 0 {
-                for (i, (_, (center, r), _)) in lod.drawn.iter().enumerate() {
-                    if cascades.covers(c, *center - self.cam.local(), *r) {
-                        list.push(index[here][i]);
-                    }
-                }
-            }
-        }
-        let n = gpu.upload(&self.draws, &self.slots, &self.water, (n_coarse, n_screen), &self.shadow_lists);
-        // Trees and rocks grow on Earth only (Earth frame = world frame).
-        let earth = &self.lods[planets::EARTH];
-        gpu.upload_shadows(&cascades.ubo(self.shadows, &haze::CONDITIONS[self.haze]), refresh);
-        // Bit mask of the cascades a caster (camera-relative bounding sphere) lands in.
-        let casts = |center: DVec3, r: f64| -> u8 {
-            (0..shadow::CASCADES).filter(|&c| refresh & (1 << c) != 0 && cascades.covers(c, center, r)).fold(0, |m, c| m | (1 << c))
-        };
-        if let Some(t) = &mut self.trees {
-            let reach = if self.shadows { cascades.reach } else { [-1.0; shadow::CASCADES] };
-            let reach = if here == planets::EARTH { reach } else { [-1.0; shadow::CASCADES] };
-            t.update(&view, &earth.drawn, earth.sea_level, &reach, casts, &cascades.c.map(|c| 2.0 * c.radius / shadow::MAP_SIZE as f64), &mut self.tree_inst, &mut self.tree_buckets);
-            gpu.upload_tree_instances(&self.tree_inst, &self.tree_buckets);
-        }
-        if let Some(r) = &mut self.rocks {
-            let reach = if self.shadows { cascades.reach } else { [-1.0; shadow::CASCADES] };
-            let reach = if here == planets::EARTH { reach } else { [-1.0; shadow::CASCADES] };
-            r.update(&view, &earth.drawn, earth.sea_level, &reach, casts, &mut self.rock_inst, &mut self.rock_buckets);
-            gpu.upload_rock_instances(&self.rock_inst, &self.rock_buckets);
-        }
+        let n = gpu.upload(&self.draws, &self.slots, &self.water, n_coarse, &FrameUbo { haze: haze::CONDITIONS[self.haze].ubo() });
 
         let target = match &self.target {
             Some(t) => {
@@ -479,10 +397,8 @@ impl App {
         // Headless-ish capture mode: wait for streaming to settle, then shoot and quit.
         let mut shot = None;
         if let Some(p) = &self.args.screenshot {
-            let trees_ready = self.trees.as_ref().is_none_or(|t| t.stats.missing == 0)
-                && self.rocks.as_ref().is_none_or(|r| r.stats.missing == 0);
             let idle = self.lods.iter().all(|l| l.idle());
-            self.idle_frames = if idle && trees_ready { self.idle_frames + 1 } else { 0 };
+            self.idle_frames = if idle { self.idle_frames + 1 } else { 0 };
             if (self.idle_frames > 5 && self.frame >= 24) || self.frame >= self.args.max_frames {
                 shot = Some(p.clone());
             }
@@ -490,18 +406,16 @@ impl App {
             self.want_shot = false;
             shot = Some(PathBuf::from(format!("shot-{}.ppm", self.frame)));
         }
-        let lod = &self.lods[here];
         if let Some(path) = gpu.end_frame(&push, &ap, n, shot.as_deref()) {
             let s = lod.stats;
             println!(
-                "captured {} after {} frames | alt {} | drawn {} | cached {} | finest level {} | trees {}",
+                "captured {} after {} frames | alt {} | drawn {} | cached {} | finest level {}",
                 path.display(),
                 self.frame,
                 fmt_len(self.cam.altitude()),
                 s.drawn,
                 s.cached,
-                s.finest_level,
-                self.trees.as_ref().map_or(0, |t| t.stats.trees)
+                s.finest_level
             );
             if self.args.screenshot.is_some() {
                 el.exit();
@@ -514,7 +428,7 @@ impl App {
             let s = lod.stats;
             let edits = lod.edits.read().unwrap().len();
             window.set_title(&format!(
-                "{} · {:.0} fps · alt {} · vitesse ×{:.2} · soleil {:02}:{:02} {:+.0}° ×{}{} · tuiles {} affichées / {} en cache / {} en calcul · niveau min {} · arbres {} · rochers {} · coins déplacés {} · mer {:+.0} m · visibilité {} · LOD {:.0}px · {}",
+                "{} · {:.0} fps · alt {} · vitesse ×{:.2} · soleil {:02}:{:02} {:+.0}° ×{}{} · tuiles {} affichées / {} en cache / {} en calcul · niveau min {} · coins déplacés {} · mer {:+.0} m · visibilité {} · LOD {:.0}px · {}",
                 planets::name(here),
                 self.frames_since_title as f64 / self.title_t,
                 fmt_len(self.cam.altitude()),
@@ -528,8 +442,6 @@ impl App {
                 s.cached,
                 s.in_flight,
                 s.finest_level,
-                self.trees.as_ref().map_or(0, |t| t.stats.trees),
-                self.rocks.as_ref().map_or(0, |r| r.stats.rocks),
                 edits,
                 self.lods[planets::EARTH].sea_level,
                 haze::CONDITIONS[self.haze].name,
@@ -554,23 +466,7 @@ impl ApplicationHandler for App {
             })
             .unwrap(),
         );
-        let t1 = Instant::now();
-        let tree_assets = trees::load(&trees::default_dir());
-        match &tree_assets {
-            Some(a) => println!("trees: {} species loaded in {:.2}s", a.species.len(), t1.elapsed().as_secs_f64()),
-            None => eprintln!("trees: none found (run tools/convert_trees.py <pack directory>)"),
-        }
-        let t2 = Instant::now();
-        let rock_assets = rocks::load(&rocks::default_dir());
-        match &rock_assets {
-            Some(_) => println!("rocks: loaded in {:.2}s", t2.elapsed().as_secs_f64()),
-            None => eprintln!("rocks: none found (run tools/convert_rocks.py <pack directory>)"),
-        }
-        let gpu = Gpu::new(&window, tree_assets.as_ref(), rock_assets.as_ref());
-        self.rocks = rock_assets.is_some().then(rocks::Rocks::new);
-        drop(rock_assets);
-        self.trees = tree_assets.as_ref().map(|a| trees::Trees::new(&a.species));
-        drop(tree_assets);
+        let gpu = Gpu::new(&window);
         println!("GPU: {}", gpu.gpu_name);
         // The vertex arena is split between the planets.
         let per = gpu::ARENA_SLOTS / planets::COUNT as u32;
@@ -617,7 +513,6 @@ impl ApplicationHandler for App {
                 self.keys.insert(code);
                 match code {
                     KeyCode::Escape => self.set_grab(false),
-                    KeyCode::KeyO if !event.repeat => self.shadows = !self.shadows,
                     KeyCode::KeyV if !event.repeat => self.haze = (self.haze + 1) % haze::CONDITIONS.len(),
                     KeyCode::KeyT if !event.repeat => self.sun.paused = !self.sun.paused,
                     KeyCode::Comma | KeyCode::Period => {
@@ -641,8 +536,6 @@ impl ApplicationHandler for App {
                     KeyCode::Digit6 => self.cam.preset(6),
                     KeyCode::Digit7 => self.cam.preset(7),
                     KeyCode::Digit8 => self.cam.preset(8),
-                    KeyCode::Digit9 => self.cam.preset(9),
-                    KeyCode::Digit0 => self.cam.preset(0),
                     KeyCode::F1 => self.cam.preset(11),
                     KeyCode::F2 => self.cam.preset(12),
                     KeyCode::F3 => self.cam.preset(13),
@@ -711,12 +604,8 @@ fn main() {
         cam,
         keys: HashSet::new(),
         grabbed: false,
-        shadows: std::env::var_os("NO_SHADOWS").is_none(),
         haze: weather,
         sun,
-        shadow_lists: Default::default(),
-        shadow_cache: Default::default(),
-        shadow_planet: usize::MAX,
         last: Instant::now(),
         title_t: 0.0,
         frames_since_title: 0,
@@ -727,12 +616,6 @@ fn main() {
         draws: Vec::with_capacity(gpu::MAX_DRAWS),
         slots: Vec::with_capacity(gpu::MAX_DRAWS),
         water: Vec::with_capacity(gpu::MAX_DRAWS),
-        trees: None,
-        tree_inst: Vec::with_capacity(trees::MAX_INSTANCES),
-        tree_buckets: Vec::new(),
-        rocks: None,
-        rock_inst: Vec::with_capacity(rocks::MAX_INSTANCES),
-        rock_buckets: Vec::new(),
         lod_us: 0.0,
         bench_start: Instant::now(),
         frame_ms: vec![],
@@ -742,8 +625,6 @@ fn main() {
     };
     el.run_app(&mut app).unwrap();
     // Drop GPU before the window.
-    drop(app.trees.take());
-    drop(app.rocks.take());
     app.lods.clear();
     drop(app.gpu.take());
 }

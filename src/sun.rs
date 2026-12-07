@@ -1,7 +1,7 @@
 //! The sun: a directional light that orbits the planet (the planet does not turn).
 //!
 //! - Not a body in the scene: only a direction, at infinity. Its disc, glare and the
-//!   whole lighting (atmosphere, terminator, shadows, night side) follow it.
+//!   whole lighting (atmosphere, terminator, night side) follow it.
 //! - Circular orbit on a great circle tilted by `TILT` to the equator: the sun climbs
 //!   higher on one side of the planet than on the other, and the poles get a short day.
 //! - One orbit = one day, `DAY_SECONDS` of real time at speed ×1.

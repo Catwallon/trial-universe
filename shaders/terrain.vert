@@ -33,7 +33,6 @@ layout(location = 5) out vec3 vUp;
 layout(location = 6) out float vSlope; // landform slope (degrees); water: 0 on skirts
 layout(location = 7) out float vSkirt; // 1 on skirt bottoms (crack fillers)
 layout(location = 8) out float vArid;  // desert field (varies over ~20 km: per vertex is plenty)
-layout(location = 9) out float vForest; // forest density (tints the ground where trees stop)
 
 #include "common.glsl"
 
@@ -93,6 +92,5 @@ void main() {
     vUp = up;
     int planet = planetOf(t.originFaceBase.z);
     vArid = WATER ? 0.0 : planet == MARS ? marsDust(up) : aridity(up);
-    vForest = WATER || planet == MARS ? 0.0 : forest(up);
     gl_Position = pc.viewProj * vec4(rel, 1.0);
 }

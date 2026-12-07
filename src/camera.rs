@@ -160,8 +160,6 @@ fn earth_preset(n: u32) -> (DVec3, f64, f64, f64) {
         }
         7 => (find_spot(Spot::Desert).0, 1.7, -10.0, 0.0),
         8 => (find_spot(Spot::Rocky).0, 1.7, -20.0, 0.0),
-        9 => (find_spot(Spot::Forest).0, 1.7, 5.0, 0.0),
-        0 => (find_spot(Spot::ForestEdge).0, 120.0, -25.0, 0.0),
         // Cube corner: three faces meet, shows the lattice seams.
         _ => (DVec3::ONE, 8.0, -70.0, 0.4),
     }
@@ -234,8 +232,6 @@ enum Spot {
     Shore,
     Desert,
     Rocky,
-    Forest,
-    ForestEdge,
 }
 
 /// Local east / north at a direction (same frame as `preset`).
@@ -263,8 +259,6 @@ fn find_spot(kind: Spot) -> (DVec3, f64) {
             Spot::Desert if a > 0.7 && h > 40.0 => slope,
             // Steepest landform (rock), away from deserts and coasts.
             Spot::Rocky if a < 0.6 && h > 40.0 => -slope,
-            Spot::Forest if a < 0.5 && h > 40.0 && crate::fields::forest(d) > 0.95 => slope,
-            Spot::ForestEdge if a < 0.5 && h > 40.0 => (crate::fields::forest(d) as f64 - 0.3).abs() * 10.0 + slope,
             Spot::Shore if a < 0.55 && lowest_around(d, 300.0).0 < -5.0 => (h - 3.0).abs() + slope * 100.0,
             _ => f64::MAX,
         }

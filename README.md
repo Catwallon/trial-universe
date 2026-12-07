@@ -7,15 +7,13 @@ transitions naturelles, et une **seconde planète martienne** voisine, visible e
 l'on peut se poser.
 
 ```bash
-./tools/convert_trees.py ~/Downloads/pine-trees-pack-lowpoly-game-ready-lods   # une fois : arbres
-./tools/convert_rocks.py ~/Downloads/rock-17-free-rock-pack-vol3              # une fois : rochers
 cargo run --release                 # vue orbitale
 cargo run --release -- --preset 3   # à 60 cm du sol
 cargo test --release
 ```
 
-Requiert `glslc` (shaderc) pour compiler les shaders au build. Sans les packs d'arbres ou de
-rochers, le jeu tourne sans arbres ou rochers.
+Requiert `glslc` (shaderc) pour compiler les shaders au build. Aucun fichier externe : pas de
+textures, de modèles 3D ni d'ombres portées.
 
 ## Contrôles
 
@@ -23,17 +21,16 @@ rochers, le jeu tourne sans arbres ou rochers.
 |---|---|
 | clic gauche | capturer la souris (Échap pour relâcher) |
 | ZQSD / WASD, Espace, C | se déplacer (vitesse ∝ altitude), Maj = ×5, molette = multiplicateur |
-| 1 … 9, 0 | orbite · prairie à 1,7 m · prairie à 60 cm · au-dessus du plus haut sommet · coin du cube · rivage · désert · pente rocheuse · dans une forêt · au-dessus d'une lisière (120 m) |
+| 1 … 8 | orbite · prairie à 1,7 m · prairie à 60 cm · au-dessus du plus haut sommet · coin du cube · rivage · désert · pente rocheuse |
 | F1 … F4 | Mars vue depuis la Terre · Mars en orbite · au sol sur Mars face à la Terre · cratères martiens |
 | `[` / `]` | baisser / monter le niveau de la mer (10 m, Maj = 100 m) |
 | E / Q | monter / descendre le coin visé (point rouge) |
 | flèches | glisser le coin visé dans le plan de la surface |
 | R / Retour arrière | réinitialiser le coin / tous les coins |
 | `+` / `-` | seuil LOD · F12 : capture `.ppm` |
-| O | ombres du soleil : oui / non |
 | V | visibilité : normale (30 km) · brumeuse (10 km) · brume (2,5 km) · très claire (80 km) |
 
-Options : `--preset N`, `--pitch DEG` (lever le regard après le preset), `--haze N` (visibilité, 0 à 3), `--screenshot fichier.ppm`, `--demo-edits`, `--bench N` (`--still` : caméra immobile). Variables : `NO_VSYNC=1` (mesure sans vsync), `NO_SHADOWS=1` (sans ombres), `LOD_DEBUG=1`.
+Options : `--preset N`, `--pitch DEG` (lever le regard après le preset), `--haze N` (visibilité, 0 à 3), `--screenshot fichier.ppm`, `--demo-edits`, `--bench N` (`--still` : caméra immobile). Variables : `NO_VSYNC=1` (mesure sans vsync), `LOD_DEBUG=1`.
 
 ## Relief (`terrain.rs`)
 
@@ -89,80 +86,6 @@ Pas de textures : chaque surface a une couleur unie. **Surfaces décidées à l'
   les couleurs sont mélangées selon ces poids.
 - Soleil local : 40° au-dessus de l'horizon où que l'on soit (pas de cycle jour/nuit).
 
-## Arbres (`trees.rs`, `tools/convert_trees.py`, `shaders/tree.*`)
-
-Pack « pine trees, lowpoly, game ready, LODs » : 15 pins (jeunes plants 1,5 m, petits 4 m, moyens
-10–14 m, grands 16–20 m, très grands 30 m), chacun en 3 maillages LOD + un billboard, écorce et
-aiguilles PBR (opacité, normales, rugosité, occlusion, translucidité).
-
-- **Conversion** : `tools/fbx.py` est un petit lecteur de FBX binaire (nœuds, propriétés, tableaux
-  zlib) ; `convert_trees.py` triangule, dé-indexe les attributs, passe de Z-up à Y-up et écrit
-  `assets/trees/trees.bin` + les textures (hors git).
-- **Placement procédural, déterministe** : la planète est découpée en cellules de 32 m (8×8
-  candidats sur une grille de 4 m avec jitter). La probabilité vient d'un champ de **forêts**
-  (taches de quelques km aux lisières découpées, partagé avec les shaders) et, hors forêt, d'une
-  faible probabilité d'**arbres isolés** (≈ 1 pour 1000 m²). Les arbres ne poussent que sur
-  l'herbe : ni plage, ni désert, ni pente rocheuse (> 12° à l'échelle du paysage), ni calotte
-  polaire. Grands pins au cœur des forêts, jeunes en lisière, mélange pour les isolés ; taille
-  ±15 %, rotation aléatoire, troncs alignés sur la verticale locale.
-- Les cellules sont générées sur 2 threads, en cache, à partir des tuiles de terrain dessinées
-  (déjà culled) ; chaque arbre choisit son LOD selon sa distance × sa taille (maillages jusqu'à
-  ~80 m pour un pin de 16 m, billboard jusqu'à 1,5 km) ; un draw instancié par espèce × LOD.
-- **Rendu** : alpha-test des aiguilles dont l'alpha est renforcé dans les petites mips (les
-  arbres ne se dégarnissent pas au loin), feuillage double face, translucidité à contre-jour,
-  occlusion ambiante cuite. Sous les forêts, la canopée assombrit le sol ; au-delà de la portée
-  des arbres, la forêt reste visible comme une teinte sombre du terrain.
-
-## Rochers (`rocks.rs`, `tools/convert_rocks.py`, `shaders/rock.*`)
-
-Pack « Rock 17 » : un seul rocher scanné (125 000 triangles, textures 4K couleur, normales,
-rugosité), sans LOD.
-
-- **LOD générés à la conversion** par regroupement de sommets (clustering) : 125 000 → 14 000
-  → 2 600 → 440 triangles. Les UV sont regroupées par îlot (la texture ne se déchire pas) mais
-  les positions par cellule seulement, donc les deux bords d'une couture restent soudés.
-- **Variété à partir d'un seul modèle** : rotation 3D aléatoire uniforme, étirement non uniforme,
-  tailles de 15 cm (galets) à 6,5 m (gros blocs), enfoui de 15 à 40 % (plus sur les pentes).
-- **Placement** (mêmes cellules de 32 m que les arbres, déterministe) : champs de blocs et
-  éboulis sur les pentes rocheuses, quelques pierres et blocs erratiques dans les prairies,
-  galets sur les plages ; rien sous la neige polaire ni dans la mer ; les blocs se regroupent
-  en amas (champ de bruit à ~100 m).
-- **LOD et distance d'affichage selon la taille à l'écran** : un bloc de 6 m reste visible de
-  loin, un galet disparaît vite.
-- Éclairés comme le reste (ombres reçues, soleil filtré par l'air, perspective aérienne) et
-  **projettent leur ombre** : les rochers de 40 cm et plus sont dessinés dans les cascades
-  (pipeline profondeur seule), y compris ceux hors écran dont l'ombre (jusqu'à 40 m) entre
-  dans l'image ; comme pour les arbres, chaque groupe d'instances est trié par première
-  cascade atteinte et chaque cascade en dessine un préfixe. Les galets n'en projettent pas
-  (invisible face au coût).
-
-## Ombres (`shadow.rs`, `shaders/shadow.glsl`)
-
-Ombres portées du soleil par le relief, les arbres et les rochers, sur le sol, les arbres (y compris leurs
-propres branches) et l'eau : 4 cascades de cartes d'ombre 2048², profondeur D32.
-
-- **Cascades** : découpe géométrique entre le sol le plus proche et la portée des ombres (4 km au
-  sol, tout le disque visible depuis l'orbite). Chaque cascade est la sphère englobante de sa
-  tranche du frustum : sa taille ne change pas quand la caméra tourne, et son centre est aligné
-  sur la grille de texels en coordonnées planète (f64) : pas de scintillement des bords. Fondu
-  enchaîné entre cascades, et vers « pas d'ombre » au bout de la portée.
-- **Pénombre réelle (PCSS)** : le soleil est un disque de 0,53°, donc un bord d'ombre s'élargit
-  de ~9,3 mm par mètre entre l'obstacle et le sol. Une recherche des bloqueurs donne la distance
-  moyenne de l'obstacle, puis un filtre PCF de cette largeur (comparaison matérielle bilinéaire,
-  disque de Vogel tourné par pixel) : ombre nette au pied d'un tronc, floue sous la canopée.
-- **Sans acné** : décalage selon la normale, biais de pente au rendu, et chaque échantillon du
-  filtre est comparé au plan du récepteur (depuis sa normale géométrique), pas à une profondeur
-  plate.
-- **Obstacles hors écran** : un arbre ou une colline derrière la caméra peut projeter son ombre
-  dans l'image. Le culling garde donc aussi les tuiles et cellules d'arbres dont le volume,
-  balayé à l'opposé du soleil (3 km pour le relief, 60 m pour les arbres), entre dans le
-  frustum ; elles ne sont dessinées que dans les cartes d'ombre.
-- **Coût maîtrisé** : chaque cascade a sa propre liste de tuiles (sphères testées contre sa
-  boîte, un `vkCmdDrawIndexedIndirect`) ; les instances d'arbres sont triées par première
-  cascade atteinte, si bien que chaque cascade dessine un préfixe de chaque groupe d'instances.
-- Sous les forêts, la canopée n'assombrit plus le soleil « à la main » (ce sont ses vraies
-  ombres) ; elle masque toujours une partie du ciel (lumière ambiante).
-
 ## Mars (`planets.rs`, `terrain.rs`, `shaders/atmosphere.glsl`)
 
 Une seconde planète, de **même rayon** que la Terre (63,7 km) : le réseau de voxels de 25 cm, le
@@ -187,8 +110,7 @@ elle couvre ~28° du ciel (55 fois la Lune), et les deux atmosphères ne se touc
 - **Moteur** : un LOD par planète (l'arène de sommets est partagée en deux), les tuiles portent
   leur planète (`face + 8 × planète`) ; la caméra suit la verticale de la planète la plus
   proche et vole librement dans l'espace entre les deux (au-delà de ~25-60 km d'altitude), en
-  conservant la direction du regard quand elle se recale. Ombres portées sur la planète où
-  l'on se trouve. Pas encore d'arbres ni de rochers sur Mars.
+  conservant la direction du regard quand elle se recale.
 
 ## Eau
 
@@ -203,7 +125,7 @@ surface est sous l'eau (fonds jusqu'à ~−630 m) ; `[` et `]` déplacent le niv
 - L'altitude de chaque sommet est calculée au second ordre depuis l'origine de la tuile
   (précise au millimètre sans coordonnées f32 à l'échelle de la planète).
 - **Rendu simple** (`shaders/water.frag`) : surface plate et opaque d'une couleur unie, éclairée
-  par le soleil et le ciel, ombrée par le relief et les arbres, voilée par l'air au loin. Ni
+  par le soleil et le ciel, voilée par l'air au loin. Ni
   vagues, ni reflets, ni réfraction, ni écume, ni caustiques. L'eau est dessinée dans la même
   passe que le terrain, avant le ciel ; ses jupes pendent sous la surface pour boucher les
   fissures entre tuiles de LOD différents.
@@ -231,13 +153,12 @@ son extinction au niveau de la mer vient de la visibilité choisie (loi de Kosch
 contraste 2 % : V = 3,912 / β, l'air pur déduit) et elle décroît avec l'altitude (hauteur
 d'échelle 1 à 1,5 km, 250 m pour la brume qui remplit les vallées) : les sommets émergent, le
 relief lointain se fond dans la couleur de l'horizon, plus clair et plus blanc vers le soleil.
-Le ciel, le terrain, l'eau, les arbres et les rochers lisent les mêmes valeurs (bloc uniforme
+Le ciel, le terrain et l'eau lisent les mêmes valeurs (bloc uniforme
 par image), V les change en direct.
 
 - **Distance de vue réduite** : une tuile que la brume cache entièrement (transmittance
   < 0,1 % sur tout trajet vers elle, borne prise à la densité de l'air au point le plus haut
-  du trajet) n'est plus dessinée ; le ciel montre le même voile à sa place. Elle reste une
-  source d'ombre pour le sol visible dans la portée des ombres. Les tuiles entièrement sous
+  du trajet) n'est plus dessinée ; le ciel montre le même voile à sa place. Les tuiles entièrement sous
   la mer ne sont pas concernées (leur surface d'eau peut être plus proche qu'elles).
 
 ## Architecture
